@@ -169,7 +169,8 @@ def reexport_reviewed_deck(output_root, bundle_id, new_id, *, layouts=None, imag
         _verify_citations_and_notes(original_deck, deck_path, cue_positions)
         manifest = staging_path / "review-inputs.json"
         write_review_inputs(manifest, deck_path, spec=inputs.spec, outline=inputs.outline, deck=inputs.deck,
-                            source=inputs.source, chunks=inputs.chunks, visual_reviews=inputs.visual_reviews)
+                            source=inputs.source, chunks=inputs.chunks, visual_reviews=inputs.visual_reviews,
+                            guidance=inputs.guidance)
         packet += (f"\n## Design re-export\n\nThis export uses the approved teaching content and recorded verdicts "
                    f"from `{bundle_id}`. The export applied presentation formatting.\n")
         if prompts_added:

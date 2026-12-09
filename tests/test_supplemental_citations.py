@@ -115,11 +115,38 @@ def test_ordinary_prompts_keep_original_source_format(monkeypatch):
     assert "role:" not in prompts[0]
 
 
-def test_supplement_cannot_displace_primary_evidence():
+def test_reviewer_checks_cpg_support_for_the_actual_claim():
     primary = {"id": "cpg", "text": "Guideline evidence"}
     supplement = {"id": "web", "kind": "supplemental", "text": "Supplemental evidence"}
-    assert critic.code_checks(_slide(["web"]), [primary, supplement]) == [
-        "Use and cite a relevant teaching point from the primary CPG.",
-    ]
+    assert critic.code_checks(_slide(["web"]), [primary, supplement]) == []
     assert critic.code_checks(_slide(["web", "cpg"]), [primary, supplement]) == []
-    assert critic.code_checks(_slide(["web"]), [supplement]) == []
+    row = critic.ContentCheck(unit_id="bullet 1", grounding="supported", claim_strength="preserved",
+                              evidence=[critic.SourceExcerpt(chunk_id="web", excerpt="Supplemental evidence")],
+                              explanation="", source_requirement="cpg_guidance")
+    assessment = critic.SlideAssessment(objective_checks=[], content_checks=[row], additional_problems=[])
+    cited = {chunk["id"]: chunk["text"] for chunk in [primary, supplement]}
+    def grade():
+        return critic._verified_grade(assessment, {}, {"bullet 1": "Teaching point"}, cited, {"cpg"})
+
+    assert not grade().passed
+    row.source_requirement = "background"
+    assert grade().passed
+    row.evidence[0].excerpt = "Unverified claim"
+    assert not grade().passed
+
+
+def test_comparison_page_reaches_review_but_is_ineligible_as_support(monkeypatch):
+    comparison = {"id": "cpg-page-2", "kind": "primary", "source": "Selected CPG", "pages": "2",
+                  "text": "A relevant selected guideline recommendation."}
+    supplement = {"id": "extra", "kind": "supplemental", "source": "Reference", "text": "Supported notes."}
+    slide = _slide(["extra"])
+    entry = OutlineEntry(title=slide.title, objective="Evaluate the evidence", time_minutes=2)
+    prompts = []
+    monkeypatch.setattr(critic, "generate", lambda prompt, *args, **kwargs: prompts.append(prompt))
+    critic.critique_slide(slide, entry, [supplement], guidance=(comparison,))
+    assert comparison["text"] in prompts[0]
+    assert "Comparison pages cannot support a citation" in prompts[0]
+    slide.citations.append(comparison["id"])
+    grade = critic.critique_slide(slide, entry, [supplement], guidance=(comparison,))
+    assert not grade.passed and "not in the retrieved chunks" in grade.problems[0]
+    assert len(prompts) == 1

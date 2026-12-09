@@ -79,7 +79,7 @@ def test_saved_run_has_fifteen_fresh_verdicts_after_restart(saved_deck, monkeypa
     started, release = Event(), Event()
     observed = []
 
-    def review(slide, entry, evidence, *, slide_index, attempt):
+    def review(slide, entry, evidence, *, slide_index, attempt, guidance):
         if slide_index == 0:
             started.set()
             assert release.wait(5)

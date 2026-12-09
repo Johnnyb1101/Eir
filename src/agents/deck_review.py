@@ -63,7 +63,8 @@ terminology and exercises suit those learners and their role. For experienced
 combat medics or other clinicians, look for the reasoning and practice supported by
 the outline, such as interpreting findings, acting on a change during reassessment,
 or reporting what matters at handoff. Flag a lesson that spends its time on basics
-those learners already know. For novices, judge whether they get the fundamentals
+those learners already know or provider-level decisions outside their role unless the
+objective calls for recognition or communication about them. For novices, judge whether they get the fundamentals
 they need. If no audience is supplied, set audience_fit to null.
 Read reveal prompts in order with their corresponding answer bullets. Account for
 the sequence in the coherence check and check that the questions let learners

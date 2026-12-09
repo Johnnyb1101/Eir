@@ -78,7 +78,7 @@ def show_outline(snapshot) -> None:
             evidence = snapshot.sources[index] if index < len(snapshot.sources) else None
             if evidence is not None and evidence.teaching_points:
                 if evidence.primary_gap:
-                    st.warning("This slide still needs supporting evidence from the selected guideline.")
+                    st.warning("This slide still needs evidence from the selected guideline for a guideline-specific claim.")
                 if evidence.blocked:
                     st.text("Evidence gaps to resolve")
                 with st.expander("Teaching points and supporting passages", expanded=evidence.blocked):
@@ -98,7 +98,8 @@ def show_outline(snapshot) -> None:
                             st.text(f"{source.source} · {source.section} · p. {source.pages}")
                         for source in evidence.supplemental:
                             location = f"{source.section} · PDF page {source.pages}" if source.pages else source.section
-                            st.text(f"Verified supplemental excerpt · {source.source} · {location}")
+                            label = "Local reference excerpt" if source.pages and not source.url else "Verified supplemental excerpt"
+                            st.text(f"{label} · {source.source} · {location}")
                             if source.excerpt:
                                 st.text(source.excerpt)
                             if source.url:
@@ -123,7 +124,7 @@ def show_supplemental_lookup(manager: RunManager, snapshot, provider) -> None:
     if snapshot.status != "awaiting_approval" or snapshot.source_extractor is None or provider != "anthropic":
         return
     st.subheader("Supplemental references")
-    st.caption("Anthropic uses the slide’s title, objective, and any public reference URL you enter. The CPG remains primary.")
+    st.caption("Anthropic uses the slide’s title, objective, and any public reference URL you enter. Review the verified excerpts against the slide’s teaching points.")
     if snapshot.supplemental_message:
         st.text(snapshot.supplemental_message)
     busy = review_in_progress(snapshot)
@@ -150,7 +151,7 @@ def show_review(manager: RunManager, snapshot) -> None:
     st.subheader("Review decision")
     st.caption("Approval starts slide generation. Revision asks for a new outline. Discard closes this run.")
     if snapshot.outline_blocked:
-        st.warning("Resolve the evidence gaps before approving. Add a page or request an outline revision.")
+        st.warning("Resolve the evidence gaps before approving. Add a relevant source excerpt or request an outline revision.")
     busy = review_in_progress(snapshot)
     with st.form(f"review-{snapshot.id}-{snapshot.revision}"):
         feedback = st.text_area(
@@ -302,7 +303,7 @@ def show_slide_repair(manager: RunManager, snapshot, provider) -> None:
             reference_url = st.text_input(
                 "Public reference URL (optional)",
                 max_chars=500,
-                help="Anthropic can look up supplemental evidence from this URL. The CPG remains primary.",
+                help="Anthropic can look up supporting evidence from this URL.",
             )
         requested = st.form_submit_button("Fix and re-review", type="primary")
     if requested:
@@ -355,6 +356,8 @@ def show_run(manager: RunManager, run_id: str, visual_config, provider) -> str |
     status_label = "Re-reviewing" if snapshot.status == "rereviewing" else snapshot.status.replace("_", " ").title()
     st.text(f"Status: {status_label}")
     st.text(f"Source: {snapshot.source_name or 'Indexed documents'}")
+    if snapshot.reference_names:
+        st.text("Additional reference PDFs · " + ", ".join(snapshot.reference_names))
     if snapshot.source_extractor is not None:
         st.text(f"Text extractor: {snapshot.source_extractor}")
     for warning in snapshot.source_warnings:
@@ -441,15 +444,21 @@ def request_form(manager: RunManager, *, disabled: bool, source_folder: str) -> 
         source_extractor = st.selectbox(
             "Selected PDF text extractor", ("pypdf", "PDFium"),
             disabled=disabled,
-            help="Used only with One selected PDF. PDFium is an opt-in text extraction pilot; the default is pypdf.",
+            help="Used for the original PDF and any local references in this run. PDFium is an opt-in extraction pilot.",
         )
+        reference_paths = ()
+        if source_paths:
+            reference_paths = st.multiselect(
+                "Additional reference PDFs (optional)", source_paths, format_func=lambda path: path.name,
+                disabled=disabled, help="For One selected PDF, choose other documents from the source folder.",
+            )
         reference_bundle_id = None
         if saved_sources:
             reference_bundle_id = st.selectbox(
                 "Reuse verified outside references (optional)", tuple(saved_sources),
                 format_func=lambda run_id: f"{saved_sources[run_id]} · {run_id}",
                 index=None, disabled=disabled,
-                help="For selected PDFs, reuse the outside excerpts from a saved run for the same PDF.",
+                help="For selected PDFs, reuse verified excerpts from a saved run with the same original PDF.",
             )
         submitted = st.form_submit_button("Create outline", type="primary", disabled=disabled)
     if source_error:
@@ -464,6 +473,9 @@ def request_form(manager: RunManager, *, disabled: bool, source_folder: str) -> 
     if source_mode == "One selected PDF" and selected_source is None:
         st.warning("Choose an available PDF before creating a direct-source outline.")
         return
+    if source_mode == "Indexed documents" and (reference_paths or reference_bundle_id):
+        st.warning("Choose One selected PDF to use additional reference PDFs or saved excerpts.")
+        return
     try:
         spec = RequestSpec(
             topic=topic.strip(), audience=audience.strip(), duration_minutes=int(duration),
@@ -473,6 +485,7 @@ def request_form(manager: RunManager, *, disabled: bool, source_folder: str) -> 
             st.session_state.selected_run_id = manager.start(
                 spec, source_path=selected_source, source_extractor=source_extractor.lower(),
                 reference_bundle_id=reference_bundle_id,
+                reference_paths=reference_paths,
             )
         else:
             st.session_state.selected_run_id = manager.start(spec)

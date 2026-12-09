@@ -7,7 +7,7 @@ from pptx.text.text import TextFrame
 from src.contracts import Citation, Deck, Outline, OutlineEntry, RequestSpec, Slide
 from src.render import render_deck
 from src.review_context import ReviewInputsError, _digest, read_review_inputs, write_review_inputs
-from src.source_pdf import SelectedPdf
+from src.source_pdf import SelectedPdf, SourcePage, reference_evidence
 from src.visual_extract import PageReview
 
 
@@ -55,6 +55,48 @@ def test_round_trip_preserves_review_content_without_pdf_bytes(bundle):
     assert result.source.pages == () and result.source.pdf_bytes == b""
     assert result.source.page_count == 3
     assert result.deck_sha256 == sha256(deck_path.read_bytes()).hexdigest()
+    assert result.guidance == (args["chunks"][0][0],)
+
+
+def test_retains_uncited_selected_cpg_pages_for_subsequent_comparison(bundle):
+    path, deck_path, args = bundle
+    cited = args["chunks"][0][0]
+    extra = {**cited, "id": "p2", "pages": "2", "text": "Other applicable guidance."}
+    write_review_inputs(path, deck_path, **args, guidance=(cited, extra))
+    saved = read_review_inputs(path, deck_path)
+    assert saved.guidance == (cited, extra)
+    assert extra["id"] not in saved.deck.slides[0].citations
+    rewrite(path, lambda payload: payload["guidance"][1].update(source="Different guideline"))
+    with pytest.raises(ReviewInputsError):
+        read_review_inputs(path, deck_path)
+
+
+@pytest.mark.parametrize("local_reference", [False, True])
+def test_round_trip_accepts_a_slide_supported_only_by_a_verified_reference(bundle, local_reference):
+    path, deck_path, args = bundle
+    chunk = args["chunks"][0][1]
+    if local_reference:
+        document = SelectedPdf("Field protocol.pdf", "Field protocol", "a" * 64,
+                               (SourcePage("p4", 4, "Handoff", "Give a report.", "Give a report."),),
+                               (), "pypdf", 4, b"")
+        chunk, = reference_evidence(document)
+    citation = Citation(chunk_id=chunk["id"], source=chunk["source"], section=chunk["section"],
+                        pages=chunk["pages"], kind="supplemental", url=chunk.get("url"))
+    slide = args["deck"].slides[0].model_copy(update={"citations": [chunk["id"]], "sources": [citation]})
+    args["deck"] = args["deck"].model_copy(update={"slides": [slide]})
+    args["chunks"] = [[chunk]]
+    render_deck(args["deck"], deck_path)
+    write_review_inputs(path, deck_path, **args)
+    assert read_review_inputs(path, deck_path).chunks == ((chunk,),)
+
+    if local_reference:
+        def change(payload):
+            payload["chunks"][0][0]["document_sha256"] = "b" * 64
+            payload["chunks_sha256"] = _digest(payload["chunks"])
+
+        rewrite(path, change)
+        with pytest.raises(ReviewInputsError):
+            read_review_inputs(path, deck_path)
 
 
 def test_rejects_modified_deck_bytes(bundle):

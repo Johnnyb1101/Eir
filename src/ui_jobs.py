@@ -22,7 +22,7 @@ from src.pipeline import (
     prepare_outline, recheck_entry, repair_draft_slide, rereview_deck, review_draft, write_run_log,
 )
 from src.review_context import ReviewInputsError, read_review_inputs, write_review_inputs
-from src.source_pdf import SelectedPdf, SourcePdfError, read_selected_pdf
+from src.source_pdf import SelectedPdf, SourcePdfError, read_selected_pdf, reference_evidence
 from src.supplemental import find_supplemental_sources, validate_reference_url
 from src.visual_extract import PageReview, review_extracted_page
 
@@ -48,6 +48,7 @@ class RunSnapshot:
     source_warnings: tuple[str, ...] = ()
     source_extractor: str | None = None
     source_pages: int = 0
+    reference_names: tuple[str, ...] = ()
     reviewing_page: int | None = None
     visual_message: str | None = None
     visual_reviews: tuple[PageReview, ...] = ()
@@ -95,6 +96,7 @@ class _Run:
     selected_source: SelectedPdf | None = None
     draft: DeckDraft | None = None
     reference_bundle_id: str | None = None
+    reference_paths: tuple[Path, ...] = ()
     retained_references: tuple[dict, ...] = ()
 
 
@@ -133,7 +135,8 @@ class RunManager:
         with self._lock:
             return self._get(run_id).snapshot
 
-    def start(self, spec, *, source_path=None, source_extractor="pypdf", reference_bundle_id=None):
+    def start(self, spec, *, source_path=None, source_extractor="pypdf", reference_bundle_id=None,
+              reference_paths=()):
         with self._lock:
             if self._current and self._current.snapshot.status in _ACTIVE:
                 raise RunConflict("Finish or discard the current run before starting another.")
@@ -141,14 +144,21 @@ class RunManager:
                 raise RunConflict("Choose an original PDF to use a PDF text extractor.")
             if reference_bundle_id is not None and (source_path is None or not self._bundle_id_valid(reference_bundle_id)):
                 raise RunConflict("Choose a selected PDF and a saved run with verified references.")
+            reference_paths = tuple(dict.fromkeys(Path(path).resolve() for path in reference_paths))
+            if reference_paths and source_path is None:
+                raise RunConflict("Choose an original PDF to use additional PDF references.")
+            source_path = Path(source_path) if source_path is not None else None
+            if reference_paths and source_path.resolve() in reference_paths:
+                raise RunConflict("Choose different PDFs for the original and additional references.")
             run_id = _run_id()
             directory = self._output / "runs" / run_id
             directory.mkdir(parents=True)
-            source_path = Path(source_path) if source_path is not None else None
             source_name = source_path.name if source_path is not None else None
             run = _Run(RunSnapshot(run_id, spec.model_copy(deep=True), source_name=source_name,
-                                   source_extractor=source_extractor if source_path is not None else None),
-                       directory, source_path=source_path, reference_bundle_id=reference_bundle_id)
+                                   source_extractor=source_extractor if source_path is not None else None,
+                                   reference_names=tuple(path.name for path in reference_paths)),
+                       directory, source_path=source_path, reference_bundle_id=reference_bundle_id,
+                       reference_paths=reference_paths)
             run.log.append(_event("human", "run_requested", request=spec.model_dump(mode="json")))
             self._current = run
             self._executor.submit(self._outline, run, None)
@@ -201,7 +211,7 @@ class RunManager:
                 prepared=PreparedOutline(inputs.outline, (), inputs.chunks, pinned_source=True,
                                          evidence_checked=any(event.get("action") == "outline_evidence_checked"
                                                               for event in log),
-                                         audience=inputs.spec.audience),
+                                         audience=inputs.spec.audience, guidance=inputs.guidance),
             )
             run.log.append(_event("human", "full_deck_rereview_requested", source_bundle=bundle_id))
             self._current = run
@@ -368,21 +378,37 @@ class RunManager:
                                       model=config["model"]))
                 if run.source_path is not None:
                     run.selected_source = read_selected_pdf(run.source_path, extractor=run.snapshot.source_extractor)
+                    sources = {}
                     if run.reference_bundle_id is not None:
                         _, saved = self._load_bundle(run.reference_bundle_id)
                         if saved.source.sha256 != run.selected_source.sha256:
                             raise RunConflict("Choose a reference bundle with the same selected PDF.")
                         sources = {chunk["id"]: chunk for group in saved.chunks for chunk in group
                                    if chunk.get("kind") == "supplemental"}
-                        run.retained_references = tuple(sources.values())
                         run.log.append(_event("eir", "saved_references_selected", source_bundle=run.reference_bundle_id,
                                               count=len(sources)))
+                    reference_warnings = []
+                    for path in run.reference_paths:
+                        try:
+                            reference = read_selected_pdf(path, extractor=run.snapshot.source_extractor)
+                        except SourcePdfError as error:
+                            raise SourcePdfError(f"{path.name}: {error}") from error
+                        if reference.sha256 == run.selected_source.sha256:
+                            raise RunConflict(f"{path.name} matches the original PDF. Choose a different reference.")
+                        chunks = reference_evidence(reference)
+                        sources.update((chunk["id"], chunk) for chunk in chunks)
+                        reference_warnings.extend(f"{reference.filename}: {warning}" for warning in reference.warnings)
+                        run.log.append(_event("eir", "local_reference_selected", filename=reference.filename,
+                                              sha256=reference.sha256, extractor=reference.extractor,
+                                              warnings=reference.warnings))
+                    run.retained_references = tuple(sources.values())
                     run.log.append(_event("eir", "source_selected", source_mode="selected_pdf",
                                           filename=run.selected_source.filename, sha256=run.selected_source.sha256,
                                           extractor=run.selected_source.extractor,
                                           warnings=run.selected_source.warnings))
                     with self._lock:
-                        run.snapshot = replace(run.snapshot, source_warnings=run.selected_source.warnings,
+                        run.snapshot = replace(run.snapshot, source_warnings=(*run.selected_source.warnings,
+                                                                            *reference_warnings),
                                                source_pages=run.selected_source.page_count)
                 else:
                     run.log.append(_event("eir", "source_selected", source_mode="indexed"))
@@ -411,7 +437,7 @@ class RunManager:
 
         try:
             with capture_usage_log(run.log):
-                prepared = recheck_entry(run.prepared, slide_number - 1, additions)
+                prepared = recheck_entry(run.prepared, slide_number - 1, (*additions, *run.retained_references))
         except (OSError, ValueError, APIError, RequestException) as error:
             _LOGGER.warning("Outline evidence recheck failed for run %s (%s)", run.snapshot.id, type(error).__name__)
             with self._lock:
@@ -459,9 +485,8 @@ class RunManager:
         try:
             with capture_usage_log(run.log):
                 result = find_supplemental_sources(entry, reference_url=reference_url)
-                pages = ([run.selected_source.as_evidence(page) for page in run.selected_source.pages]
-                         if run.prepared.evidence_checked and result.chunks else ())
-                prepared = attach_supplemental(run.prepared, slide_index, result, primary_candidates=pages)
+                prepared = attach_supplemental(run.prepared, slide_index, result,
+                                               primary_candidates=run.retained_references)
         except Exception as error:
             kind = type(error).__name__
             _LOGGER.error("Reference lookup failed for Eir run %s slide %s (%s)",
@@ -483,6 +508,8 @@ class RunManager:
             message = f"No source excerpts could be verified for slide {slide_number}."
         with self._lock:
             run.prepared = prepared
+            retained = {chunk["id"]: chunk for chunk in (*run.retained_references, *result.chunks)}
+            run.retained_references = tuple(retained.values())
             if prepared.evidence_checked:
                 self._log_outline_evidence(run, prepared, run.snapshot.revision + 1)
             run.snapshot = replace(run.snapshot, sources=prepared.evidence, revision=run.snapshot.revision + 1,
@@ -505,7 +532,7 @@ class RunManager:
                 temporary = Path(staging) / "review-inputs.json"
                 write_review_inputs(temporary, deck_path, spec=run.snapshot.spec, outline=prepared.outline,
                                     deck=draft.deck, source=run.selected_source, chunks=prepared.chunks,
-                                    visual_reviews=run.snapshot.visual_reviews)
+                                    visual_reviews=run.snapshot.visual_reviews, guidance=prepared.guidance)
                 temporary.replace(destination)
         except (OSError, ReviewInputsError) as error:
             if required:
@@ -606,7 +633,8 @@ class RunManager:
                 ordered = sorted(evidence.values(), key=lambda chunk: chunk.get("kind") == "supplemental")
                 draft, grade = repair_draft_slide(run.draft, entry, index, ordered,
                                                  correction=correction, attempt=attempt, notes_only=notes_only,
-                                                 audience=run.snapshot.spec.audience)
+                                                 audience=run.snapshot.spec.audience,
+                                                 guidance=(*run.prepared.guidance, *run.retained_references))
             run.log.append(_event("eir", "slide_repair_reviewed", slide_number=slide_number, attempt=attempt,
                                   passed=grade.passed, problems=grade.problems))
             if draft is None:

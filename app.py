@@ -67,6 +67,10 @@ def show_outline(snapshot) -> None:
         with st.container(border=True):
             st.text(f"{index + 1}. {entry.title} · {entry.time_minutes} min")
             st.text(entry.objective)
+            if entry.reveal_prompts:
+                st.text("Questions to ask before revealing the answers")
+                for number, prompt in enumerate(entry.reveal_prompts, start=1):
+                    st.text(f"{number}. {prompt}")
             if entry.required_points:
                 st.text("Required points to cover")
                 for point in entry.required_points:
@@ -420,6 +424,11 @@ def request_form(manager: RunManager, *, disabled: bool, source_folder: str) -> 
         duration = st.number_input(
             "Duration in minutes", min_value=2, value=30, step=1, disabled=disabled
         )
+        teaching_instructions = st.text_area(
+            "Teaching instructions (optional)", disabled=disabled,
+            placeholder="e.g. On the final practice slide, ask two questions before revealing the answers.",
+            help="Request question-first slides anywhere in the lesson. Check the proposed questions before approving.",
+        )
         source_mode = st.radio(
             "Source", ("Indexed documents", "One selected PDF"),
             disabled=disabled, horizontal=True,
@@ -457,7 +466,8 @@ def request_form(manager: RunManager, *, disabled: bool, source_folder: str) -> 
         return
     try:
         spec = RequestSpec(
-            topic=topic.strip(), audience=audience.strip(), duration_minutes=int(duration)
+            topic=topic.strip(), audience=audience.strip(), duration_minutes=int(duration),
+            teaching_instructions=teaching_instructions.strip(),
         )
         if source_mode == "One selected PDF":
             st.session_state.selected_run_id = manager.start(

@@ -3,6 +3,7 @@
 import argparse
 import json
 import re
+from dataclasses import replace
 from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
@@ -18,6 +19,7 @@ from src.review_context import read_review_inputs, write_review_inputs
 
 _IMAGE_KEYS = {"slide_number", "slide_title", "filename", "sha256", "alt_text", "credit", "source_url",
                "license_url", "changes"}
+_REVEAL_CUE = "Ask each question and pause for a response. Click once to reveal each answer."
 
 
 def _verified_image(path, deck):
@@ -53,7 +55,7 @@ def _paragraph_signature(text_frame):
             for paragraph in text_frame.paragraphs]
 
 
-def _verify_citations_and_notes(original_path, redesigned_path):
+def _verify_citations_and_notes(original_path, redesigned_path, cue_positions=None):
     original = Presentation(original_path)
     redesigned = Presentation(redesigned_path)
     old_references = _paragraph_signature(original.slides[-1].placeholders[1].text_frame)
@@ -63,6 +65,8 @@ def _verify_citations_and_notes(original_path, redesigned_path):
     for number, (old, new) in enumerate(zip(original.slides, redesigned.slides, strict=True), 1):
         old_notes = _paragraph_signature(old.notes_slide.notes_text_frame) if old.has_notes_slide else []
         new_notes = _paragraph_signature(new.notes_slide.notes_text_frame) if new.has_notes_slide else []
+        if cue_positions and number in cue_positions:
+            old_notes.insert(cue_positions[number], (_REVEAL_CUE, ()))
         if old_notes != new_notes:
             raise ValueError(f"Slide {number} notes or citation links changed during re-export.")
 
@@ -79,7 +83,37 @@ def _retain_image(original_deck, staging_path, credit):
                           credit=credit["credit"], source_url=credit["source_url"])
 
 
-def reexport_reviewed_deck(output_root, bundle_id, new_id, *, layouts=None, image_record=None):
+def _with_reveal_prompts(inputs, path):
+    record = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(record, dict) or not record:
+        raise ValueError("The reveal record must map teaching slide numbers to question lists.")
+    slides, entries = inputs.deck.slides.copy(), inputs.outline.entries.copy()
+    changed = {}
+    cue_positions = {}
+    for key, prompts in record.items():
+        if not re.fullmatch(r"[1-9][0-9]*", key) or not 1 <= int(key) <= len(slides):
+            raise ValueError("Use existing one-based teaching slide numbers in the reveal record.")
+        number = int(key)
+        index = number - 1
+        if not isinstance(prompts, list) or not prompts or len(prompts) != len(slides[index].bullets):
+            raise ValueError(f"Provide one question for each answer on slide {number}.")
+        slide = slides[index]
+        notes = slide.speaker_notes
+        if not slide.reveal_prompts:
+            cue_positions[number] = len(notes.split("\n"))
+            notes = f"{notes}\n{_REVEAL_CUE}"
+        slides[index] = type(slide).model_validate(
+            {**slide.model_dump(), "speaker_notes": notes, "reveal_prompts": prompts}, strict=True,
+        )
+        entries[index] = type(entries[index]).model_validate(
+            {**entries[index].model_dump(), "reveal_prompts": prompts}, strict=True,
+        )
+        changed[number] = slides[index].reveal_prompts
+    return replace(inputs, deck=inputs.deck.model_copy(update={"slides": slides}),
+                   outline=inputs.outline.model_copy(update={"entries": entries})), changed, cue_positions
+
+
+def reexport_reviewed_deck(output_root, bundle_id, new_id, *, layouts=None, image_record=None, reveal_record=None):
     if not all(re.fullmatch(r"[A-Za-z0-9_-]+", value) for value in (bundle_id, new_id)):
         raise ValueError("Use saved run IDs for the source and destination.")
     root = Path(output_root).resolve()
@@ -110,6 +144,13 @@ def reexport_reviewed_deck(output_root, bundle_id, new_id, *, layouts=None, imag
     selected_layouts = {int(number): layout for number, layout in previous_design.get("layouts", {}).items()}
     selected_layouts.update(layouts or {})
     previous_credit = previous_design.get("image")
+    prompts_added = {}
+    cue_positions = {}
+    if reveal_record is not None:
+        inputs, prompts_added, cue_positions = _with_reveal_prompts(inputs, reveal_record)
+        for number in prompts_added:
+            if selected_layouts.get(number) == "comparison" and number not in (layouts or {}):
+                selected_layouts.pop(number)
     image, credit = _verified_image(Path(image_record), inputs.deck) if image_record else (None, None)
 
     with TemporaryDirectory(dir=runs) as staging:
@@ -125,12 +166,19 @@ def reexport_reviewed_deck(output_root, bundle_id, new_id, *, layouts=None, imag
             if image is None:
                 image, credit = _retain_image(original_deck, staging_path, previous_credit), previous_credit
         render_deck(inputs.deck, deck_path, layouts=selected_layouts, image=image)
-        _verify_citations_and_notes(original_deck, deck_path)
+        _verify_citations_and_notes(original_deck, deck_path, cue_positions)
         manifest = staging_path / "review-inputs.json"
         write_review_inputs(manifest, deck_path, spec=inputs.spec, outline=inputs.outline, deck=inputs.deck,
                             source=inputs.source, chunks=inputs.chunks, visual_reviews=inputs.visual_reviews)
         packet += (f"\n## Design re-export\n\nThis export uses the approved teaching content and recorded verdicts "
                    f"from `{bundle_id}`. The export applied presentation formatting.\n")
+        if prompts_added:
+            packet += "\n## Question-first delivery\n\nInstructor-supplied prompts accompany the reviewed answers.\n"
+            for number, prompts in sorted(prompts_added.items()):
+                packet += f"\n### Slide {number}\n\n"
+                packet += "".join(f"- {prompt}\n" for prompt in prompts)
+                if number in cue_positions:
+                    packet += f"\n**Instructor cue** — {_REVEAL_CUE}\n"
         if credit is not None:
             packet += "The credited teaching figure was checked against its publication separately from the slide verdicts.\n"
             packet += "\n" + visual_credit_section(credit)
@@ -138,7 +186,7 @@ def reexport_reviewed_deck(output_root, bundle_id, new_id, *, layouts=None, imag
         audit.append({"agent": "eir", "action": "powerpoint_design_reexport", "source_bundle": bundle_id,
                       "previous_deck_sha256": inputs.deck_sha256,
                       "deck_sha256": sha256(deck_path.read_bytes()).hexdigest(),
-                      "layouts": selected_layouts, "image": credit,
+                      "layouts": selected_layouts, "image": credit, "reveal_prompts_added": prompts_added,
                       "time": datetime.now().astimezone().isoformat(timespec="seconds")})
         (staged_bundle / original_log.name).write_text(json.dumps(audit, indent=2, ensure_ascii=False), encoding="utf-8")
         manifest_bytes = manifest.read_bytes()
@@ -169,12 +217,14 @@ def main():
     parser.add_argument("--output-root", type=Path, default=Path("output"))
     parser.add_argument("--layout", type=_parse_layout, action="append", default=[])
     parser.add_argument("--image-record", type=Path, help="Local JSON record for a verified image and its license")
+    parser.add_argument("--reveal-record", type=Path, help="Local JSON mapping slide numbers to question lists")
     args = parser.parse_args()
     if len(dict(args.layout)) != len(args.layout):
         parser.error("Assign only one layout per slide.")
     try:
         print(reexport_reviewed_deck(args.output_root, args.bundle_id, args.new_id,
-                                     layouts=dict(args.layout), image_record=args.image_record))
+                                     layouts=dict(args.layout), image_record=args.image_record,
+                                     reveal_record=args.reveal_record))
     except (ValueError, OSError) as error:
         parser.error(str(error))
 

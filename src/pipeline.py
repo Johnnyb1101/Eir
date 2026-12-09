@@ -50,6 +50,7 @@ class PreparedOutline:
     chunks: tuple[list[dict], ...]
     pinned_source: bool = False
     evidence_checked: bool = False
+    audience: str = ""
 
 
 @dataclass(frozen=True)
@@ -76,10 +77,11 @@ def prepare_outline(spec, feedback=None, *, selected_source=None, supplemental=(
                  for item, page in zip(selected_source.outline_evidence(), selected_source.pages, strict=True)]
         outline = outline_deck(spec, [*shown, *supplemental], feedback)
         if not isinstance(outline, GroundedOutline):
-            return _prepare_evidence(outline, shown, selected_source.evidence_for, pinned_source=True)
+            return _prepare_evidence(outline, shown, selected_source.evidence_for, pinned_source=True,
+                                     audience=spec.audience)
         available = [dict(selected_source.as_evidence(page), kind="primary") for page in selected_source.pages]
         prepared = _prepare_evidence(Outline(topic=outline.topic, entries=outline.entries), shown,
-                                     selected_source.evidence_for, pinned_source=True)
+                                     selected_source.evidence_for, pinned_source=True, audience=spec.audience)
         prepared = replace(prepared, evidence_checked=True)
         for index, assessment in enumerate(outline.coverage):
             prepared = _apply_entry_checks(prepared, index, [*available, *supplemental], assessment)
@@ -89,15 +91,15 @@ def prepare_outline(spec, feedback=None, *, selected_source=None, supplemental=(
 
     shown = document_sections(retrieve(spec.topic))
     outline = outline_deck(spec, shown, feedback)
-    return _prepare_evidence(outline, shown, lambda entry: retrieve(entry_query(entry)))
+    return _prepare_evidence(outline, shown, lambda entry: retrieve(entry_query(entry)), audience=spec.audience)
 
 
-def prepare_approved_outline(outline, *, selected_source=None, indexed_source=None):
+def prepare_approved_outline(outline, *, selected_source=None, indexed_source=None, audience=""):
     if (selected_source is None) == (indexed_source is None):
         raise ValueError("Provide exactly one source for the approved outline")
     if selected_source is not None:
         return _prepare_evidence(outline, selected_source.outline_evidence(),
-                                 selected_source.evidence_for, pinned_source=True)
+                                 selected_source.evidence_for, pinned_source=True, audience=audience)
 
     from src.retrieve import document_sections, entry_query, retrieve
 
@@ -105,10 +107,10 @@ def prepare_approved_outline(outline, *, selected_source=None, indexed_source=No
     shown = document_sections(hits)
     return _prepare_evidence(outline, shown,
                              lambda entry: retrieve(entry_query(entry), source=indexed_source),
-                             pinned_source=True)
+                             pinned_source=True, audience=audience)
 
 
-def _prepare_evidence(outline, shown, evidence_for, *, pinned_source=False):
+def _prepare_evidence(outline, shown, evidence_for, *, pinned_source=False, audience=""):
     from src.agents.outliner import classify_entry
 
     entry_chunks = tuple(evidence_for(entry) for entry in outline.entries)
@@ -121,7 +123,7 @@ def _prepare_evidence(outline, shown, evidence_for, *, pinned_source=False):
             classification["state"], sources, tuple(classification["fabricated"]),
             tuple(classification["unmatched"]),
         ))
-    return PreparedOutline(outline, tuple(evidence), entry_chunks, pinned_source)
+    return PreparedOutline(outline, tuple(evidence), entry_chunks, pinned_source=pinned_source, audience=audience)
 
 
 def _source_passage(chunk, quote=None):
@@ -136,7 +138,7 @@ def _apply_entry_checks(prepared, index, available, assessment):
     for row in assessment.checks:
         checks.setdefault(row.point_number, []).append(row)
     points = []
-    for number, point in enumerate((*entry.required_points, entry.objective), 1):
+    for number, point in enumerate((*entry.required_points, entry.objective, *entry.reveal_prompts), 1):
         rows = checks.get(number, [])
         if len(rows) != 1:
             points.append(TeachingPointEvidence(point, gap="The outline review omitted or repeated this check."))
@@ -201,6 +203,12 @@ def attach_supplemental(prepared, slide_index, result, *, primary_candidates=())
     return replace(prepared, evidence=tuple(evidence), chunks=tuple(chunks))
 
 
+def _reveal_answer_problem(entry, bullets):
+    if entry.reveal_prompts and (len(bullets) != len(entry.reveal_prompts) or any(not bullet.strip() for bullet in bullets)):
+        return f"Write exactly {len(entry.reveal_prompts)} nonblank answer bullets in the approved question order."
+    return None
+
+
 def build_deck(prepared, *, on_retry=None, on_slide=None, refresh_sources=False):
     from src.agents.critic import critique_slide
     from src.agents.writer import add_sources, write_slide
@@ -226,26 +234,28 @@ def build_deck(prepared, *, on_retry=None, on_slide=None, refresh_sources=False)
         grade = None
         for attempt in range(1, 4):
             try:
-                candidate = write_slide(entry, chunks, feedback, slide_index=index, attempt=attempt)
+                candidate = write_slide(entry, chunks, feedback, slide_index=index, attempt=attempt,
+                                        audience=prepared.audience)
             except (ValidationError, json.JSONDecodeError) as error:
                 feedback = [f"Your previous reply was rejected: {error}"]
                 if on_retry:
                     on_retry(attempt, None)
                 continue
-            if prepared.evidence_checked and (
+            problem = _reveal_answer_problem(entry, candidate.bullets)
+            if (prepared.evidence_checked or entry.reveal_prompts) and (
                 candidate.title != entry.title or candidate.time_minutes != entry.time_minutes
                 or not candidate.bullets or any(not bullet.strip() for bullet in candidate.bullets)
                 or not candidate.speaker_notes.strip()
             ):
-                feedback = [
-                    "Use the approved title and timing and provide teaching bullets and speaker notes.",
-                ]
+                problem = problem or "Use the approved title and timing and provide teaching bullets and speaker notes."
+            if problem:
+                feedback = [problem]
                 record_usage({"agent": "writer_validation", "slide_index": index, "attempt": attempt,
                               "passed": False, "problems": feedback, "time": datetime.now().isoformat(timespec="seconds")})
                 if on_retry:
                     on_retry(attempt, feedback)
                 continue
-            slide = candidate
+            slide = candidate.model_copy(update={"reveal_prompts": entry.reveal_prompts.copy()})
             grade = critique_slide(slide, entry, chunks, slide_index=index, attempt=attempt)
             record_usage({
                 "agent": "verdict", "slide_index": index, "attempt": attempt,
@@ -272,7 +282,7 @@ def build_deck(prepared, *, on_retry=None, on_slide=None, refresh_sources=False)
     return DeckDraft(Deck(title=prepared.outline.topic, slides=slides), grades, attempts, tuple(flags))
 
 
-def repair_draft_slide(draft, entry, slide_index, chunks, *, correction, attempt, notes_only=False):
+def repair_draft_slide(draft, entry, slide_index, chunks, *, correction, attempt, notes_only=False, audience=""):
     from src.agents.critic import critique_slide
     from src.agents.writer import add_sources, write_slide
 
@@ -283,7 +293,7 @@ def repair_draft_slide(draft, entry, slide_index, chunks, *, correction, attempt
     current = draft.deck.slides[slide_index]
     slide = write_slide(entry, chunks, draft.grades[slide_index].problems,
                         slide_index=slide_index, attempt=attempt,
-                        current_slide=current, correction=correction)
+                        current_slide=current, correction=correction, audience=audience, notes_only=notes_only)
     if notes_only:
         citations = list(dict.fromkeys([*current.citations, *slide.citations]))
         slide = slide.model_copy(update={"title": current.title, "bullets": current.bullets.copy(),
@@ -291,9 +301,15 @@ def repair_draft_slide(draft, entry, slide_index, chunks, *, correction, attempt
     if (slide.title != entry.title or slide.time_minutes != entry.time_minutes
             or not slide.bullets or any(not bullet.strip() for bullet in slide.bullets) or not slide.speaker_notes.strip()):
         return None, SlideGrade(passed=False, problems=["The revision must keep the approved timing and include slide content."])
+    problem = _reveal_answer_problem(entry, slide.bullets)
+    if problem:
+        return None, SlideGrade(passed=False, problems=[problem])
+    if notes_only and current.reveal_prompts != entry.reveal_prompts:
+        return None, SlideGrade(passed=False, problems=["The current questions differ from the approved reveal prompts."])
     if not primary_ids.intersection(slide.citations):
         return None, SlideGrade(passed=False, problems=["The revision needs a citation to the primary CPG."])
 
+    slide = slide.model_copy(update={"reveal_prompts": entry.reveal_prompts.copy()})
     grade = critique_slide(slide, entry, chunks, slide_index=slide_index, attempt=attempt)
     if not grade.passed:
         return None, grade
@@ -331,10 +347,10 @@ def rereview_deck(deck, prepared, *, on_slide=None):
     return DeckDraft(deck, grades, [1] * len(grades), tuple(flags))
 
 
-def review_draft(draft, outline):
+def review_draft(draft, outline, *, audience=""):
     from src.agents.deck_review import review_lesson
 
-    return replace(draft, lesson_review=review_lesson(draft.deck, outline))
+    return replace(draft, lesson_review=review_lesson(draft.deck, outline, audience=audience))
 
 
 def write_run_log(path, log):
@@ -345,7 +361,18 @@ def export_draft(draft, artifacts, log, *, on_rendered=None, selected_source=Non
     from src.packet import write_packet
     from src.render import render_deck
 
-    render_deck(draft.deck, artifacts.deck)
+    if any(slide.reveal_prompts for slide in draft.deck.slides):
+        from tempfile import TemporaryDirectory
+
+        from src.review_context import validate_exported_reveals
+
+        with TemporaryDirectory(dir=artifacts.deck.parent) as staging:
+            staged = Path(staging) / artifacts.deck.name
+            render_deck(draft.deck, staged)
+            validate_exported_reveals(draft.deck, staged)
+            staged.replace(artifacts.deck)
+    else:
+        render_deck(draft.deck, artifacts.deck)
     if on_rendered:
         on_rendered()
     write_run_log(artifacts.log, log)

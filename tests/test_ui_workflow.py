@@ -173,3 +173,62 @@ def test_streamlit_approval_flow(manager, example_pipeline, monkeypatch):
         }
     finally:
         streamlit.cache_resource.clear()
+
+
+def test_streamlit_teaching_instructions_show_questions_and_packet_answers(manager, example_pipeline, monkeypatch):
+    streamlit = pytest.importorskip("streamlit")
+    from streamlit.testing.v1 import AppTest
+
+    instructions = "Ask two questions on the practice slide before revealing the answers."
+    prompts = ["What do you assess first?", "What information do you record?"]
+    answers = ["Check the scene for hazards.", "Record the time of the assessment."]
+
+    def outline(spec, chunks, feedback):
+        assert spec.teaching_instructions == instructions
+        return Outline(topic=spec.topic, entries=[
+            OutlineEntry(title="Introduction", objective="Introduce the assessment", time_minutes=2,
+                         chunk_ids=[chunks[0]["id"]]),
+            OutlineEntry(title="Practice", objective="Practice the assessment", time_minutes=2,
+                         chunk_ids=[chunks[0]["id"]], reveal_prompts=prompts),
+        ])
+
+    def write(entry, chunks, feedback=None, **_):
+        return Slide(title=entry.title, bullets=answers if entry.reveal_prompts else ["Assessment overview"],
+                     speaker_notes="Pause for discussion.", time_minutes=entry.time_minutes,
+                     citations=[chunks[0]["id"]], reveal_prompts=entry.reveal_prompts)
+
+    streamlit.cache_resource.clear()
+    monkeypatch.setattr("src.ui_jobs.RunManager", lambda _: manager)
+    monkeypatch.setattr(outliner, "outline_deck", outline)
+    monkeypatch.setattr(writer, "write_slide", write)
+    monkeypatch.setattr(critic, "critique_slide", lambda *_, **__: SlideGrade(passed=True))
+    app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "app.py"), default_timeout=10)
+    try:
+        app.run()
+        app.text_input[0].set_value("Assessment training")
+        app.text_input[1].set_value("New team members")
+        app.number_input[0].set_value(4)
+        next(area for area in app.text_area if area.label == "Teaching instructions (optional)").set_value(instructions)
+        next(button for button in app.button if button.label == "Create outline").click().run()
+        run_id = manager.active_id()
+        await_status(manager, run_id, "awaiting_approval")
+        app.run()
+        assert not app.exception
+        assert {f"{index}. {prompt}" for index, prompt in enumerate(prompts, start=1)} <= {
+            element.value for element in app.text
+        }
+
+        next(button for button in app.button if button.label == "Approve outline").click().run()
+        result = await_status(manager, run_id, "completed")
+        packet = result.artifacts.packet.read_text(encoding="utf-8")
+        assert "## Slide 1: Introduction\n**Content:**\n- Assessment overview" in packet
+        practice = packet.split("## Slide 2: Practice", 1)[1]
+        assert f"1. {prompts[0]}\n   - **Answer:** {answers[0]}\n" in practice
+        assert f"2. {prompts[1]}\n   - **Answer:** {answers[1]}\n" in practice
+        assert "Pause for discussion." in practice
+        assert "Training guideline, Assessment, 2-3" in practice
+        events = json.loads(result.artifacts.log.read_text(encoding="utf-8"))
+        request = next(event["request"] for event in events if event.get("action") == "run_requested")
+        assert request["teaching_instructions"] == instructions
+    finally:
+        streamlit.cache_resource.clear()

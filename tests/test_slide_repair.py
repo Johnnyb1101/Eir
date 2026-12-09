@@ -42,7 +42,10 @@ def test_only_passing_repair_replaces_flagged_slide_and_exports_bundle(tmp_path,
     writer_inputs = []
     critic_inputs = []
 
-    def write(entry, chunks, feedback=None, *, slide_index, attempt, current_slide=None, correction=None):
+    def write(entry, chunks, feedback=None, *, slide_index, attempt, audience,
+              current_slide=None, correction=None, notes_only=False):
+        assert audience == "Medics"
+        assert not notes_only
         if current_slide is None:
             return Slide(title=entry.title, bullets=[f"Original slide {slide_index + 1}"],
                          speaker_notes="Original notes", time_minutes=2, citations=[first.id])

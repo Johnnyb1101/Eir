@@ -68,6 +68,7 @@ def _objective_points(entry):
 
 def _content_units(slide):
     units = {"title": slide.title}
+    units.update((f"question {i}", prompt) for i, prompt in enumerate(slide.reveal_prompts, 1))
     units.update((f"bullet {i}", bullet) for i, bullet in enumerate(slide.bullets, 1))
     paragraphs = [line.strip() for line in slide.speaker_notes.splitlines() if line.strip()]
     units.update((f"note {i}", paragraph) for i, paragraph in enumerate(paragraphs, 1))
@@ -102,7 +103,8 @@ def _verified_grade(assessment, points, units, cited):
         label = f"Objective {identity} ({points[identity]})"
         if row.status != "covered":
             problems.append(f"{label}: {row.explanation or 'Teaching point is missing or unclear.'}")
-        elif not any(_verify_excerpt(row.lesson_excerpt, text) for key, text in units.items() if key != "title"):
+        elif not any(_verify_excerpt(row.lesson_excerpt, text) for key, text in units.items()
+                     if key.startswith(("bullet ", "note "))):
             problems.append(f"{label}: Review did not identify an excerpt in the bullets or speaker notes.")
 
     for identity, row in content.items():
@@ -149,6 +151,13 @@ Cited chunk IDs: {json.dumps(slide.citations)}
 Retrieved source text: {source_text}
 
 JSON schema: {json.dumps(SlideAssessment.model_json_schema())}"""
+    if slide.reveal_prompts:
+        prompt += ("\nEach question is shown before the same-numbered answer bullet. Flag any question whose "
+                   "bullet does not answer it or whose answer is given away by the title or any visible question. "
+                   "A question alone cannot satisfy a teaching objective. Check each question for substantive "
+                   "clinical claims or assumptions in its setup. A clearly hypothetical setup can supply "
+                   "example observations, but claims about what those findings mean or how to act on them "
+                   "require exact cited excerpts, even when phrased as part of a question.")
     if enriched:
         prompt += ("\nUse the primary CPG for clinical recommendations and require source attribution "
                    "in speaker notes for supplemental claims. Flag unsupported supplemental claims, "
@@ -167,6 +176,8 @@ JSON schema: {json.dumps(SlideAssessment.model_json_schema())}"""
 
 def critique_slide(slide, entry, chunks, slide_index=None, attempt=None):
     problems = code_checks(slide, chunks)
+    if slide.reveal_prompts != entry.reveal_prompts:
+        problems.append("Show the approved reveal questions in the same order.")
     if problems:
         return SlideGrade(passed=False, problems=problems)
     return grade_slide(slide, entry, chunks, slide_index=slide_index, attempt=attempt)

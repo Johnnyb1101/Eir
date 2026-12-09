@@ -42,9 +42,11 @@ def test_reveals_require_one_nonblank_answer_per_question(prompts, bullets):
         make_slide(bullets=bullets, reveal_prompts=prompts)
 
 
-def test_normal_draft_keeps_requested_middle_questions_and_retries_answer_count(monkeypatch):
+@pytest.mark.parametrize("instructions", ["Pose two reveal questions on the middle slide.",
+                                          "Include a two-question knowledge check on the middle slide."])
+def test_normal_draft_keeps_requested_middle_questions_and_retries_answer_count(monkeypatch, instructions):
     spec = RequestSpec(topic="Reassessment", duration_minutes=6, audience=AUDIENCE,
-                       teaching_instructions="Pose two reveal questions on the middle slide.")
+                       teaching_instructions=instructions)
     first = ENTRY.model_copy(update={"title": "Opening", "reveal_prompts": []})
     last = ENTRY.model_copy(update={"title": "Closing", "reveal_prompts": []})
     plan = outliner.GroundedOutline(topic=spec.topic, entries=[first, ENTRY, last],
@@ -53,6 +55,7 @@ def test_normal_draft_keeps_requested_middle_questions_and_retries_answer_count(
     def outline_generation(prompt, *_args, **_kwargs):
         assert spec.teaching_instructions in prompt
         assert "one row per reveal prompt" in prompt
+        assert "Use reveal_prompts for a requested knowledge check, readback, or question-first slide" in prompt
         assert "changes on reassessment" in prompt
         return plan
 

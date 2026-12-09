@@ -40,6 +40,7 @@ class ImagePlacement:
     alt_text: str
     credit: str
     source_url: str
+    key: tuple[tuple[str, str], ...] = ()
 
 
 def _citation_text(c, *, enriched, include_location):
@@ -329,8 +330,30 @@ def _reveal_rows(slide, prompts, answers, right):
     add_reveal_timing(slide, answer_ids)
 
 
-def _add_image(slide, placement):
-    x, y, width, height = _IMAGE_LEFT, 2.28, _RIGHT - _IMAGE_LEFT, 3.48
+def _caption_height(text, width, size):
+    lines = _line_count(text, width * 72 * 0.95 * 120 / size, _measurement_font(False))
+    return lines * (size + 6) / 72 + 0.06
+
+
+def _add_image(slide, placement, index, count):
+    row_height = 4.6 / count
+    y = 2.1 + index * row_height
+    width = _RIGHT - _IMAGE_LEFT
+    credit_height = _caption_height(placement.credit, width, 11)
+    height = row_height - credit_height - 0.22
+    if height < 1:
+        raise ValueError(f"Slide {placement.slide_number} has too many figures or too much credit text to fit.")
+    x = _IMAGE_LEFT
+    if placement.key:
+        key_width = 2.92
+        x -= key_width + 0.12
+        key_text = "\n".join(f"{number}. {label}" for number, label in placement.key)
+        if _caption_height(key_text, key_width, 12) > height:
+            raise ValueError(f"The complete figure key on slide {placement.slide_number} does not fit. "
+                             "Divide these figures or labels across slides.")
+        key = _textbox(slide, key_text, x, y, key_width, height, 12, _INK)
+        key.name = f"Eir figure key {index + 1}"
+        x += key_width + 0.12
     with Image.open(placement.path) as image:
         scale = min(width / image.width, height / image.height)
         image_width, image_height = image.width * scale, image.height * scale
@@ -341,7 +364,7 @@ def _add_image(slide, placement):
     )
     picture.name = "Eir credited image"
     picture._element.nvPicPr.cNvPr.set("descr", placement.alt_text)
-    credit = _textbox(slide, placement.credit, x, 5.94, width, 0.66, 11,
+    credit = _textbox(slide, placement.credit, _IMAGE_LEFT, y + height + 0.07, width, credit_height, 11,
                       _TEAL)
     for paragraph in credit.text_frame.paragraphs:
         for run in paragraph.runs:
@@ -371,7 +394,7 @@ def _add_references(prs, refs, *, enriched):
     _footer(slide)
 
 
-def render_deck(deck, path, *, layouts=None, image: ImagePlacement | None = None):
+def render_deck(deck, path, *, layouts=None, image: ImagePlacement | None = None, images=()):
     """Render editable PowerPoint slides with optional one-based teaching layouts and image."""
     prs = Presentation()
     prs.slide_width = Inches(40 / 3)
@@ -380,8 +403,14 @@ def render_deck(deck, path, *, layouts=None, image: ImagePlacement | None = None
     layouts = layouts or {}
     if any(type(number) is not int or not 1 <= number <= len(deck.slides) for number in layouts):
         raise ValueError("Layout numbers must identify one-based teaching slides")
-    if image and (type(image.slide_number) is not int or not 1 <= image.slide_number <= len(deck.slides)):
-        raise ValueError("The image must be placed on a teaching slide")
+    by_slide = {}
+    figures = list(images)
+    if image is not None:
+        figures.append(image)
+    for figure in figures:
+        if type(figure.slide_number) is not int or not 1 <= figure.slide_number <= len(deck.slides):
+            raise ValueError("The image must be placed on a teaching slide")
+        by_slide.setdefault(figure.slide_number, []).append(figure)
     enriched = any(c.kind == "supplemental" for slide in deck.slides for c in slide.sources)
     refs = {}
     for number, s in enumerate(deck.slides, start=1):
@@ -389,8 +418,11 @@ def render_deck(deck, path, *, layouts=None, image: ImagePlacement | None = None
             raise ValueError(f"Teaching slide {number} must have visible content")
         slide = prs.slides.add_slide(prs.slide_layouts[1])
         opening = number == 1
-        with_image = image is not None and number == image.slide_number
-        right = _IMAGE_LEFT - 0.36 if with_image else _RIGHT
+        figures = by_slide.get(number, ())
+        has_keys = any(figure.key for figure in figures)
+        right = _IMAGE_LEFT - 0.36 if figures else _RIGHT
+        if has_keys:
+            right -= 3.04
         _header(slide, s.title, opening=opening)
         layout = layouts.get(number)
         if s.reveal_prompts:
@@ -411,8 +443,8 @@ def render_deck(deck, path, *, layouts=None, image: ImagePlacement | None = None
             _teaching_body(slide, s.bullets, right)
         else:
             raise ValueError(f"Unsupported teaching layout {layout!r}")
-        if with_image:
-            _add_image(slide, image)
+        for index, figure in enumerate(figures):
+            _add_image(slide, figure, index, len(figures))
         _footer(slide, number)
 
         notes = slide.notes_slide.notes_text_frame

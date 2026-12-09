@@ -1,9 +1,10 @@
+from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
 
 from src.llm import capture_usage_log, record_usage
 from src.parser import parse_request
-from src.pipeline import RunArtifacts, build_deck, export_draft, prepare_outline
+from src.pipeline import RunArtifacts, build_deck, export_draft, prepare_outline, review_draft
 
 
 def show_outline(prepared):
@@ -48,7 +49,12 @@ def main():
                 "time": datetime.now().isoformat(timespec="seconds"),
             })
         draft = build_deck(prepared, on_retry=show_retry, refresh_sources=True)
+        draft = review_draft(draft, prepared.outline, audience=spec.audience,
+                             teaching_instructions=spec.teaching_instructions)
+        record_usage({"agent": "eir", "action": "whole_lesson_review", **asdict(draft.lesson_review),
+                      "time": datetime.now().astimezone().isoformat(timespec="seconds")})
 
+    print(f"Whole-lesson review: {draft.lesson_review.status}. See the review packet for findings.")
     if draft.flags:
         print("\nFLAGGED FOR HUMAN REVIEW:")
         for note in draft.flags:

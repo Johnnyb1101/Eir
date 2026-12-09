@@ -66,9 +66,25 @@ or reporting what matters at handoff. Flag a lesson that spends its time on basi
 those learners already know or provider-level decisions outside their role unless the
 objective calls for recognition or communication about them. For novices, judge whether they get the fundamentals
 they need. If no audience is supplied, set audience_fit to null.
+Across the lesson check whether unfamiliar terms and prerequisites arrive before learners
+need them and whether a named framework is fully taught by the time learners apply it.
+For applied objectives, look for realistic scenarios, recognizable cues, practical
+instruction at the intended role's depth, and the decision or next action learners can
+take. Consider treatment or escalation when relevant to the objective. Credit earlier
+slides and instructor notes. An opening may preview these skills and a closing may
+synthesize them. In each finding identify the affected slide, concrete gap, and a
+specific teaching change grounded in the supplied lesson or outline.
+Use objective_coverage for a missing procedure or follow-up required by a slide's objective.
+Treat the figure inventory as the approved visuals available in the exported deck. If the
+request explicitly calls for a visual or an activity depends on a figure or practice sample
+that the deck and notes do not provide, flag the affected slide in objective_coverage and name
+the missing material. A citation alone does not provide a figure inside the deck. A clear
+reference to a separate resource can work when the request allows that setup. When the text
+leaves a spatial relationship or sequence unclear, identify what the instructor should illustrate.
 Read reveal prompts in order with their corresponding answer bullets. Account for
 the sequence in the coherence check and check that the questions let learners
-think before seeing their answers.
+think before seeing their answers. When a question needs a case detail or a data value,
+check that the audience can see it. Pause and click cues belong in speaker notes.
 Do not assess visual design or source grounding here."""
 
 
@@ -127,11 +143,11 @@ def _assessment_issues(assessment, outline, slide_count, *, audience):
     return issues
 
 
-def review_lesson(deck, outline, *, audience="") -> LessonReview:
+def review_lesson(deck, outline, *, audience="", teaching_instructions="", figure_credits=()) -> LessonReview:
     """Review lesson structure in one structured call, plus deterministic checks.
 
     Review failures are returned as ``unavailable``, never as a passing review.
-    No visual extraction notes or source material are accepted by this interface.
+    Only approved figure descriptions and keys are supplied. No visual extraction notes or source text are used.
     """
     mechanical = _mechanical_issues(deck, outline)
     payload = {
@@ -148,9 +164,14 @@ def review_lesson(deck, outline, *, audience="") -> LessonReview:
                        for slide in deck.slides],
         },
         "response_schema": _Assessment.model_json_schema(),
+        "approved_figures": [{"slide_number": figure["slide_number"], "description": figure["alt_text"],
+                              "visible_key": figure.get("key", {})}
+                             for figure in figure_credits],
     }
     if audience:
         payload["audience"] = audience
+    if teaching_instructions:
+        payload["teaching_instructions"] = teaching_instructions
     try:
         assessment = generate(json.dumps(payload, ensure_ascii=False), _Assessment,
                               system=SYSTEM, agent="deck_review", structured=True)

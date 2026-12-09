@@ -57,6 +57,8 @@ Add the next row to check the complete learning objective, including the substan
 the title. After the objective, provide one row per reveal prompt in its listed order. Support the
 answer each question should elicit and any substantive claims in its setup. A teaching scenario may
 be hypothetical, but its expected interpretation and answer must follow from the passages.
+Instructor delivery choices such as asking a question, pausing or revealing an answer are not
+source claims. When they appear alongside a teaching claim, assess the teaching claim alone.
 Quote all passages needed together.
 Passages must use the supplied chunk_id and quote the smallest complete contiguous span that
 supports the entire point, including conditions and uncertainty. Quotes must match the supplied
@@ -77,12 +79,24 @@ learners, explain foundational concepts at the level their work requires. Choose
 the requested objective and audience first. Include provider-level decisions outside a learner's
 role only when awareness of them directly serves that objective.
 
-Use reveal_prompts only when the request's teaching instructions or the instructor's feedback explicitly
-asks to show questions before their answers. Honor the requested placement anywhere in the lesson.
-Use an empty reveal_prompts list for every other slide. On each requested reveal slide, list one to
+Plan backwards from what these learners will actually do in their working setting.
+Introduce unfamiliar terms and prerequisite skills before first use. When teaching a named
+mnemonic, sequence or framework, cover each component and its practical meaning. For an
+applied objective, select realistic cues and a decision the learner owns. Plan how learners
+will recognize the cue, perform the relevant task at the required depth, interpret the
+result and take the supported next action (including treatment or escalation when relevant).
+Use these elements where they serve the objective, across the lesson as needed. When a
+visual would teach a spatial relationship, sequence or comparison, make the relationship
+learners must see explicit in the objective so a suitable visual can be selected.
+
+Use reveal_prompts for a requested knowledge check, readback, or question-first slide, even when the
+request does not specify animation. Honor the requested placement anywhere in the lesson. Use an empty
+reveal_prompts list for other slides. On each requested reveal slide, list one to
 three short questions in the order they will be answered. Every question must have a distinct concise,
 source-supported answer. Show the reasoning task or essential scenario context without giving away the
-answer in the question or title. Use specific clinical questions only when the audience and evidence
+answer in the question or title. Include the case details learners need to answer on screen, even if
+the instructor will read them aloud. Write only learner-facing text in each prompt. Keep pause and
+click instructions for the speaker notes. Use specific clinical questions only when the audience and evidence
 support them. Do not invent clinical thresholds, findings with unsupported implications or recommendations."""
 
 
@@ -132,7 +146,8 @@ sources, make that gap explicit. Use supplemental excerpts selectively when they
 {coverage_prompt}
 Set each entry's chunk_ids to the IDs it uses and outside_sources to any unverified leads.
 Write titles, objectives, and required points in lesson language. Source requirement tags, visual
-placement, and citation instructions belong outside the teaching text.
+placement, citation instructions, and instructor pause or click cues belong outside the teaching
+points and objectives. For a knowledge check, list what learners must decide, explain, or do.
 
 Request: {spec.model_dump_json()}
 Instructor feedback: {json.dumps(human_feedback or '', ensure_ascii=False)}

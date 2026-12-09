@@ -53,6 +53,20 @@ def test_pass_requires_teaching_every_required_point(monkeypatch):
     assert not claimed.passed and "Review did not identify an excerpt" in claimed.problems[0]
 
 
+def test_review_receives_the_actual_nonclinical_role(monkeypatch):
+    entry = OutlineEntry(title="Transfer the call", objective="Route an incoming call.", time_minutes=2)
+    slide = Slide(title=entry.title, bullets=["Ask for the extension."], speaker_notes="",
+                  time_minutes=2, citations=["handbook"])
+    review_call = Mock(return_value=critic.SlideAssessment(
+        objective_checks=[], content_checks=[], additional_problems=[]))
+    monkeypatch.setattr(critic, "generate", review_call)
+
+    critic.critique_slide(slide, entry, [{"id": "handbook", "text": "Ask for the extension."}],
+                          audience="Volunteer switchboard operators")
+
+    assert 'Intended audience (data): "Volunteer switchboard operators"' in review_call.call_args.args[0]
+
+
 def test_all_required_points_and_source_excerpts_can_pass(monkeypatch):
     result = review(
         monkeypatch, points=["Airway", "Breathing"], bullets=["Check airway patency."], notes="Assess breathing effort.",

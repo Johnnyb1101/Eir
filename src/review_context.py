@@ -150,13 +150,16 @@ def _validate(payload, deck_bytes):
                         tuple(guidance) or tuple(legacy_guidance.values()))
 
 
-def _validate_presentation(deck, deck_bytes):
+def _validate_presentation(deck, deck_bytes, *, check_citations=False):
     actual = Presentation(BytesIO(deck_bytes))
-    _require(len(actual.slides) == len(deck.slides) + 1)
-    _require(actual.slides[-1].shapes.title.text == "References")
-    _require(validate_reveal_timing(actual.slides[-1], []))
+    citations = [citation for model in deck.slides for citation in model.sources]
+    _require(len(actual.slides) == len(deck.slides) + bool(citations))
+    if citations:
+        _require(actual.slides[-1].shapes.title.text == "References")
+        _require(validate_reveal_timing(actual.slides[-1], []))
     # Use python-pptx's own string encoding for newlines, soft breaks and emoji.
     expected = Presentation()
+    enriched = any(citation.kind == "supplemental" for citation in citations)
     for model, slide in zip(deck.slides, actual.slides, strict=False):
         reference = expected.slides.add_slide(expected.slide_layouts[1])
         reference.shapes.title.text = model.title
@@ -188,6 +191,28 @@ def _validate_presentation(deck, deck_bytes):
         count = len(notes.paragraphs)
         _require(len(actual_notes.paragraphs) == count + 1 + len(model.sources))
         _require("\n".join(p.text for p in actual_notes.paragraphs[:count]) == notes.text)
+        if check_citations:
+            from src.render import _add_citation
+
+            notes.add_paragraph().text = ""
+            for citation in model.sources:
+                _add_citation(notes.add_paragraph(), citation, enriched=enriched)
+            _require(_text_and_links(actual_notes) == _text_and_links(notes))
+
+    if check_citations and citations:
+        from src.render import _add_references
+
+        refs = {}
+        for citation in citations:
+            refs.setdefault((citation.kind, citation.source, citation.url), citation)
+        _add_references(expected, refs.values(), enriched=enriched)
+        _require(_text_and_links(actual.slides[-1].placeholders[1].text_frame) ==
+                 _text_and_links(expected.slides[-1].placeholders[1].text_frame))
+
+
+def _text_and_links(frame):
+    return [(paragraph.text, [run.hyperlink.address for run in paragraph.runs if run.hyperlink.address])
+            for paragraph in frame.paragraphs]
 
 
 def _validate_reveals(slide, model, reference_frame):
@@ -206,20 +231,12 @@ def _validate_reveals(slide, model, reference_frame):
     _require(validate_reveal_timing(slide, answer_ids))
 
 
-def validate_exported_reveals(deck, deck_path):
-    """Check a saved reveal deck before publishing, including runs without source manifests."""
-    actual = Presentation(deck_path)
-    has_references = any(slide.sources for slide in deck.slides)
-    _require(len(actual.slides) == len(deck.slides) + has_references)
-    reference = Presentation()
-    frame = reference.slides.add_slide(reference.slide_layouts[1]).placeholders[1].text_frame
-    for model, slide in zip(deck.slides, actual.slides, strict=False):
-        if model.reveal_prompts:
-            _validate_reveals(slide, model, frame)
-        else:
-            _require(validate_reveal_timing(slide, []))
-    if has_references:
-        _require(validate_reveal_timing(actual.slides[-1], []))
+def validate_exported_presentation(deck, deck_path):
+    """Check teaching text, notes, citations and native reveals before publishing."""
+    try:
+        _validate_presentation(deck, Path(deck_path).read_bytes(), check_citations=True)
+    except _READ_ERRORS:
+        raise ReviewInputsError("The PowerPoint export did not preserve the reviewed lesson.") from None
 
 
 _READ_ERRORS = (OSError, ValueError, TypeError, KeyError, AttributeError, IndexError, BadZipFile, XMLSyntaxError)

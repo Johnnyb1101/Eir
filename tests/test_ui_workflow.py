@@ -1,3 +1,4 @@
+from hashlib import sha256
 import json
 from pathlib import Path
 import sys
@@ -7,7 +8,7 @@ from types import ModuleType, SimpleNamespace
 import pytest
 
 from src import ui_jobs
-from src.agents import critic, outliner, writer
+from src.agents import critic, deck_review, outliner, writer
 from src.contracts import Outline, OutlineEntry, RequestSpec, Slide, SlideGrade
 from src.llm import record_usage
 from src.pipeline import PreparedOutline
@@ -53,6 +54,8 @@ def example_pipeline(monkeypatch):
     monkeypatch.setattr(critic, "critique_slide", lambda *_, **__: SlideGrade(
         passed=False, problems=["Assessment objective needs review"],
     ))
+    monkeypatch.setattr(deck_review, "review_lesson", lambda _deck, _outline, *, audience, **_options:
+                        deck_review.LessonReview("passed" if audience else "unavailable", ()))
 
 
 @pytest.fixture
@@ -86,6 +89,7 @@ def test_review_revision_progress_and_saved_run(manager, example_pipeline):
     assert result.artifacts.deck.read_bytes().startswith(b"PK")
     packet = result.artifacts.packet.read_text(encoding="utf-8")
     assert "NEEDS REVIEW" in packet
+    assert "## Whole-lesson review\n**Status:** PASSED" in packet
     assert "Training guideline, Assessment, 2-3" in packet
     events = json.loads(result.artifacts.log.read_text(encoding="utf-8"))
     assert [event.get("action") for event in events if event["agent"] == "human"] == [
@@ -94,6 +98,45 @@ def test_review_revision_progress_and_saved_run(manager, example_pipeline):
     assert sum(event["agent"] == "writer" for event in events) == 3
     assert manager.active_id() is None
     assert manager.history()[0].flags == result.flags
+
+
+def test_approved_figure_is_in_initial_export_and_survives_notes_repair(manager, example_pipeline,
+                                                                      monkeypatch, tmp_path):
+    from PIL import Image
+
+    from src.reexport import figure_credits, validate_exported_figures
+
+    spec = RequestSpec(topic="Diagram practice", audience="New staff", duration_minutes=2)
+    run_id = manager.start(spec)
+    outline = await_status(manager, run_id, "awaiting_approval")
+    image = tmp_path / "diagram.png"
+    Image.new("RGB", (60, 50), "teal").save(image)
+    filename = tmp_path / "figure.json"
+    record = {"slide_number": 1, "slide_title": "Wrong title", "filename": image.name,
+              "sha256": sha256(image.read_bytes()).hexdigest(), "alt_text": "Practice diagram",
+              "credit": "Test diagram · CC BY 4.0", "source_url": "https://example.com/diagram",
+              "license_url": "https://creativecommons.org/licenses/by/4.0/", "changes": "None.",
+              "key": {"1": "First item", "2": "Second item"}, "visible_numbers": [1, 2]}
+    filename.write_text(json.dumps(record), encoding="utf-8")
+    with pytest.raises(ValueError, match="approved slide title"):
+        manager.approve(run_id, outline.revision, image_record=filename)
+    record["slide_title"] = outline.outline.entries[0].title
+    filename.write_text(json.dumps(record), encoding="utf-8")
+    manager.approve(run_id, outline.revision, image_record=filename)
+    initial = await_status(manager, run_id, "completed")
+    image.unlink()
+
+    monkeypatch.setattr(critic, "critique_slide", lambda *_, **__: SlideGrade(passed=True))
+    manager.repair_slide(run_id, initial.revision, 1, "Clarify the notes", notes_only=True)
+    repaired = await_status(manager, run_id, "completed")
+    assert repaired.artifacts.deck != initial.artifacts.deck
+    assert not repaired.flags
+    for artifacts in (initial.artifacts, repaired.artifacts):
+        audit = json.loads(artifacts.log.read_text(encoding="utf-8"))
+        credits = figure_credits(audit, sha256(artifacts.deck.read_bytes()).hexdigest())
+        assert len(credits) == 1 and credits[0]["key"] == record["key"]
+        validate_exported_figures(artifacts.deck, credits)
+        assert record["credit"] in artifacts.packet.read_text(encoding="utf-8")
 
 
 def test_selected_pdf_run_combines_local_and_saved_evidence_across_revisions(manager, tmp_path, monkeypatch):
@@ -203,7 +246,9 @@ def test_cli_uses_shared_pipeline_and_existing_output_paths(example_pipeline, mo
     (log,) = (tmp_path / "logs").glob("run_*.json")
     assert packet.stem.removeprefix("review_packet_") == log.stem.removeprefix("run_")
     assert "Updated assessment" in packet.read_text(encoding="utf-8")
-    assert "FLAGGED FOR HUMAN REVIEW" in capsys.readouterr().out
+    output = capsys.readouterr().out
+    assert "FLAGGED FOR HUMAN REVIEW" in output
+    assert "Whole-lesson review: passed" in output
 
 
 def test_streamlit_approval_flow(manager, example_pipeline, monkeypatch):

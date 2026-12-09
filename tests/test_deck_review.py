@@ -73,6 +73,30 @@ def test_review_lesson_collects_editorial_and_mechanical_issues(monkeypatch):
     ]
 
 
+def test_review_receives_instruction_and_only_approved_figure_descriptions(monkeypatch):
+    deck, outline = _lesson()
+    assessment = _assessment()
+    assessment.objective_coverage[1].status = "missing"
+    assessment.objective_coverage[1].explanation = "Provide the chart learners need for this exercise."
+
+    def generate(prompt, *_args, **_kwargs):
+        payload = json.loads(prompt)
+        assert payload["teaching_instructions"] == "Include a chart on slide 2."
+        assert payload["approved_figures"] == [{"slide_number": 1, "description": "An example diagram",
+                                               "visible_key": {"1": "First marker"}}]
+        return assessment
+
+    monkeypatch.setattr(deck_review, "generate", generate)
+    review = deck_review.review_lesson(
+        deck, outline, teaching_instructions="Include a chart on slide 2.",
+        figure_credits=[{"slide_number": 1, "alt_text": "An example diagram", "key": {"1": "First marker"},
+                         "sha256": "private-record"}],
+    )
+    assert review.status == "issues"
+    assert review.issues == (deck_review.LessonIssue(2, "objective_coverage",
+                                                    "Provide the chart learners need for this exercise."),)
+
+
 def test_review_failure_is_unavailable_and_keeps_mechanical_findings(monkeypatch):
     deck, outline = _lesson()
     deck.slides[0].title = "Wrong title"

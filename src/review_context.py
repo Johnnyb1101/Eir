@@ -30,6 +30,7 @@ class ReviewInputs:
     visual_reviews: tuple[PageReview, ...]
     deck_sha256: str
     guidance: tuple[dict, ...] = ()
+    instructor_confirmations: tuple[tuple[str, ...], ...] = ()
 
 
 def _digest(value):
@@ -83,7 +84,7 @@ def _validate(payload, deck_bytes):
     _require(set(metadata) == {"filename", "title", "sha256", "warnings", "extractor", "page_count"})
     for key in ("filename", "title", "sha256"):
         _text(metadata[key])
-    _require(metadata["extractor"] in {"pypdf", "pdfium"})
+    _require(metadata["extractor"] in {"pypdf", "pdfium", "pptx"})
     _require(type(metadata["page_count"]) is int and metadata["page_count"] > 0)
     _require(isinstance(metadata["warnings"], list))
     for warning in metadata["warnings"]:
@@ -100,10 +101,17 @@ def _validate(payload, deck_bytes):
         by_guidance_id[chunk["id"]] = chunk
     chunks = payload["chunks"]
     _require(isinstance(chunks, list) and len(chunks) == len(deck.slides) == len(outline.entries))
+    confirmations = payload.get("instructor_confirmations", [[] for _ in deck.slides])
+    _require(isinstance(confirmations, list) and len(confirmations) == len(deck.slides))
     legacy_guidance = {}
-    for slide, entry, group in zip(deck.slides, outline.entries, chunks, strict=True):
+    for slide, entry, group, confirmed in zip(deck.slides, outline.entries, chunks, confirmations, strict=True):
         _require(slide.reveal_prompts == entry.reveal_prompts)
-        _require(isinstance(group, list) and bool(group))
+        allowed_points = {*entry.required_points, entry.objective, *entry.reveal_prompts}
+        _require(isinstance(confirmed, list) and all(isinstance(point, str) and point in allowed_points
+                                                     for point in confirmed) and len(set(confirmed)) == len(confirmed))
+        _require(all(point in {*slide.bullets, *slide.reveal_prompts} or point in slide.speaker_notes
+                     for point in confirmed))
+        _require(isinstance(group, list) and (group or confirmed) and (slide.citations or confirmed))
         by_id = {}
         for chunk in group:
             _validate_chunk(chunk)
@@ -147,7 +155,8 @@ def _validate(payload, deck_bytes):
     _validate_presentation(deck, deck_bytes)
     return ReviewInputs(spec, outline, deck, source, tuple(tuple(group) for group in chunks),
                         tuple(reviews), payload["deck_sha256"],
-                        tuple(guidance) or tuple(legacy_guidance.values()))
+                        tuple(guidance) or tuple(legacy_guidance.values()),
+                        tuple(map(tuple, confirmations)) if any(confirmations) else ())
 
 
 def _validate_presentation(deck, deck_bytes, *, check_citations=False):
@@ -255,7 +264,8 @@ def read_review_inputs(path: Path, deck_path: Path) -> ReviewInputs:
 
 
 def write_review_inputs(path, deck_path, *, spec: RequestSpec, outline: Outline,
-                        deck: Deck, source: SelectedPdf, chunks, visual_reviews=(), guidance=()) -> None:
+                        deck: Deck, source: SelectedPdf, chunks, visual_reviews=(), guidance=(),
+                        instructor_confirmations=()) -> None:
     """Validate before writing a self-contained manifest without PDF bytes or paths."""
     try:
         deck_bytes = Path(deck_path).read_bytes()
@@ -268,6 +278,8 @@ def write_review_inputs(path, deck_path, *, spec: RequestSpec, outline: Outline,
                    "visual_reviews": [asdict(review) for review in visual_reviews]}
         if guidance:
             payload["guidance"] = list(guidance)
+        if any(instructor_confirmations):
+            payload["instructor_confirmations"] = instructor_confirmations
         payload = json.loads(json.dumps(payload, ensure_ascii=False, allow_nan=False))
         _validate(payload, deck_bytes)
         Path(path).write_text(json.dumps({"payload": payload, "payload_sha256": _digest(payload)},

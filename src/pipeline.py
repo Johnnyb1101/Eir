@@ -25,6 +25,12 @@ class TeachingPointEvidence:
     point: str
     passages: tuple[EvidenceSource, ...] = ()
     gap: str = ""
+    requires_primary: bool = False
+    confirmed: bool = False
+
+    @property
+    def blocked(self):
+        return bool(self.gap) and not self.confirmed
 
 
 @dataclass(frozen=True)
@@ -40,7 +46,7 @@ class OutlineEvidence:
 
     @property
     def blocked(self):
-        return self.primary_gap or any(point.gap for point in self.teaching_points)
+        return self.primary_gap or any(point.blocked for point in self.teaching_points)
 
 
 @dataclass(frozen=True)
@@ -52,6 +58,10 @@ class PreparedOutline:
     evidence_checked: bool = False
     audience: str = ""
     guidance: tuple[dict, ...] = ()
+    confirmations: tuple[tuple[str, ...], ...] = ()
+
+    def confirmed_points(self, index):
+        return self.confirmations[index] if self.confirmations else ()
 
 
 @dataclass(frozen=True)
@@ -71,7 +81,7 @@ class RunArtifacts:
 
 
 def _selected_guidance(selected_source):
-    return tuple(dict(selected_source.as_evidence(page), kind="primary") for page in selected_source.pages)
+    return tuple(dict(selected_source.as_evidence(page), kind="primary") for page in selected_source.pages if page.text)
 
 
 def prepare_outline(spec, feedback=None, *, selected_source=None, supplemental=()):
@@ -79,7 +89,8 @@ def prepare_outline(spec, feedback=None, *, selected_source=None, supplemental=(
 
     if selected_source is not None:
         shown = [{**item, "kind": "primary", "full_text": page.text}
-                 for item, page in zip(selected_source.outline_evidence(), selected_source.pages, strict=True)]
+                 for item, page in zip(selected_source.outline_evidence(),
+                                       (page for page in selected_source.pages if page.text), strict=True)]
         outline = outline_deck(spec, [*shown, *supplemental], feedback)
         available = _selected_guidance(selected_source)
         if not isinstance(outline, GroundedOutline):
@@ -138,6 +149,22 @@ def _source_passage(chunk, quote=None):
                           url=chunk.get("url"), excerpt=quote, primary=chunk.get("kind") != "supplemental")
 
 
+def entry_points(entry):
+    return (*entry.required_points, entry.objective, *entry.reveal_prompts)
+
+
+def confirm_teaching_point(prepared, index, point_index):
+    slide = prepared.evidence[index]
+    points = list(slide.teaching_points)
+    points[point_index] = replace(points[point_index], confirmed=True)
+    evidence = list(prepared.evidence)
+    evidence[index] = replace(slide, teaching_points=tuple(points),
+                              primary_gap=any(p.blocked and p.requires_primary for p in points))
+    confirmations = [prepared.confirmed_points(i) for i in range(len(evidence))]
+    confirmations[index] = tuple(dict.fromkeys((*confirmations[index], points[point_index].point)))
+    return replace(prepared, evidence=tuple(evidence), confirmations=tuple(confirmations))
+
+
 def _apply_entry_checks(prepared, index, available, assessment):
     entry = prepared.outline.entries[index]
     by_id = {chunk["id"]: chunk for chunk in available}
@@ -145,11 +172,12 @@ def _apply_entry_checks(prepared, index, available, assessment):
     for row in assessment.checks:
         checks.setdefault(row.point_number, []).append(row)
     points = []
-    primary_gap = False
-    for number, point in enumerate((*entry.required_points, entry.objective, *entry.reveal_prompts), 1):
+    confirmed = set(prepared.confirmed_points(index))
+    for number, point in enumerate(entry_points(entry), 1):
         rows = checks.get(number, [])
         if len(rows) != 1:
-            points.append(TeachingPointEvidence(point, gap="The outline review omitted or repeated this check."))
+            points.append(TeachingPointEvidence(point, gap="The outline review omitted or repeated this check.",
+                                                confirmed=point in confirmed))
             continue
         row, = rows
         passages = []
@@ -161,10 +189,11 @@ def _apply_entry_checks(prepared, index, available, assessment):
         gap = row.gap.strip()
         if not passages or len(passages) != len(row.passages):
             gap = gap or "The outline review did not supply a verifiable passage for this point."
-        if row.source_requirement == "cpg_guidance" and not any(p.primary for p in passages):
-            primary_gap = True
+        needs_primary = row.source_requirement == "cpg_guidance" and not any(p.primary for p in passages)
+        if needs_primary:
             gap = gap or "This recommendation needs an applicable passage from the selected CPG."
-        points.append(TeachingPointEvidence(point, tuple(passages) if not gap else (), gap))
+        points.append(TeachingPointEvidence(point, tuple(passages) if not gap else (), gap, needs_primary,
+                                            point in confirmed))
 
     verified = {passage.id: passage for point in points for passage in point.passages}
     groups = list(prepared.chunks)
@@ -175,7 +204,7 @@ def _apply_entry_checks(prepared, index, available, assessment):
     primary_passages = tuple(passage for passage in verified.values() if passage.primary)
     state = "PARTLY SOURCED" if verified and outside else "SOURCED" if verified else "UNSOURCED"
     evidence[index] = replace(evidence[index], teaching_points=tuple(points), state=state,
-                              primary_gap=primary_gap,
+                              primary_gap=any(point.blocked and point.requires_primary for point in points),
                               fabricated=tuple(key for key in requested if key not in by_id),
                               unmatched=tuple(key for key in requested if key in by_id and key not in verified),
                               retrieved=primary_passages,
@@ -183,12 +212,12 @@ def _apply_entry_checks(prepared, index, available, assessment):
     return replace(prepared, chunks=tuple(groups), evidence=tuple(evidence))
 
 
-def recheck_entry(prepared, index, added):
+def recheck_entry(prepared, index, added, *, focus=None):
     from src.agents.outliner import check_entry
 
     group = {chunk["id"]: chunk for chunk in (*prepared.chunks[index], *added, *prepared.guidance)}
     available = list(group.values())
-    assessment = check_entry(prepared.outline.entries[index], available)
+    assessment = check_entry(prepared.outline.entries[index], available, **({"focus": focus} if focus else {}))
     return _apply_entry_checks(prepared, index, available, assessment)
 
 
@@ -238,6 +267,8 @@ def build_deck(prepared, *, on_retry=None, on_slide=None, refresh_sources=False)
     attempts = []
     flags = []
     for index, (entry, chunks) in enumerate(zip(prepared.outline.entries, prepared.chunks, strict=True)):
+        confirmed = prepared.confirmed_points(index)
+        confirmation_arg = {"confirmed_points": confirmed} if confirmed else {}
         if refresh_sources:
             chunks = retrieve(entry_query(entry))
         feedback = None
@@ -246,7 +277,7 @@ def build_deck(prepared, *, on_retry=None, on_slide=None, refresh_sources=False)
         for attempt in range(1, 4):
             try:
                 candidate = write_slide(entry, chunks, feedback, slide_index=index, attempt=attempt,
-                                        audience=prepared.audience)
+                                        audience=prepared.audience, **confirmation_arg)
             except (ValidationError, json.JSONDecodeError) as error:
                 feedback = [f"Your previous reply was rejected: {error}"]
                 if on_retry:
@@ -265,9 +296,11 @@ def build_deck(prepared, *, on_retry=None, on_slide=None, refresh_sources=False)
                 if on_retry:
                     on_retry(attempt, feedback)
                 continue
-            slide = candidate.model_copy(update={"reveal_prompts": entry.reveal_prompts.copy()})
+            slide = _preserve_confirmation_text(
+                candidate.model_copy(update={"reveal_prompts": entry.reveal_prompts.copy()}), confirmed,
+            )
             grade = critique_slide(slide, entry, chunks, slide_index=index, attempt=attempt,
-                                   guidance=prepared.guidance, audience=prepared.audience)
+                                   guidance=prepared.guidance, audience=prepared.audience, **confirmation_arg)
             record_usage({
                 "agent": "verdict", "slide_index": index, "attempt": attempt,
                 "passed": grade.passed, "problems": grade.problems,
@@ -293,19 +326,29 @@ def build_deck(prepared, *, on_retry=None, on_slide=None, refresh_sources=False)
     return DeckDraft(Deck(title=prepared.outline.topic, slides=slides), grades, attempts, tuple(flags))
 
 
+def _preserve_confirmation_text(slide, confirmed):
+    existing = {*slide.bullets, *slide.reveal_prompts, *slide.speaker_notes.splitlines()}
+    missing = [point for point in confirmed if point not in existing]
+    if missing:
+        slide = slide.model_copy(update={"speaker_notes": "\n".join((slide.speaker_notes, *missing))})
+    return slide
+
+
 def repair_draft_slide(draft, entry, slide_index, chunks, *, correction, attempt, notes_only=False,
-                       audience="", guidance=()):
+                       audience="", guidance=(), confirmed_points=()):
     from src.agents.critic import critique_slide
     from src.agents.writer import add_sources, write_slide
 
     source_ids = {chunk["id"] for chunk in chunks}
-    if not source_ids:
+    if not source_ids and not confirmed_points:
         return None, SlideGrade(passed=False, problems=["Add a relevant source passage to repair this slide."])
 
     current = draft.deck.slides[slide_index]
+    confirmation_arg = {"confirmed_points": confirmed_points} if confirmed_points else {}
     slide = write_slide(entry, chunks, draft.grades[slide_index].problems,
                         slide_index=slide_index, attempt=attempt,
-                        current_slide=current, correction=correction, audience=audience, notes_only=notes_only)
+                        current_slide=current, correction=correction, audience=audience, notes_only=notes_only,
+                        **confirmation_arg)
     if notes_only:
         citations = list(dict.fromkeys([*current.citations, *slide.citations]))
         slide = slide.model_copy(update={"title": current.title, "bullets": current.bullets.copy(),
@@ -318,12 +361,13 @@ def repair_draft_slide(draft, entry, slide_index, chunks, *, correction, attempt
         return None, SlideGrade(passed=False, problems=[problem])
     if notes_only and current.reveal_prompts != entry.reveal_prompts:
         return None, SlideGrade(passed=False, problems=["The current questions differ from the approved reveal prompts."])
-    if not source_ids.intersection(slide.citations):
+    if not confirmed_points and not source_ids.intersection(slide.citations):
         return None, SlideGrade(passed=False, problems=["The revision needs a citation to supporting evidence."])
 
     slide = slide.model_copy(update={"reveal_prompts": entry.reveal_prompts.copy()})
+    slide = _preserve_confirmation_text(slide, confirmed_points)
     grade = critique_slide(slide, entry, chunks, slide_index=slide_index, attempt=attempt,
-                           guidance=guidance, audience=audience)
+                           guidance=guidance, audience=audience, **confirmation_arg)
     if not grade.passed:
         return None, grade
 
@@ -346,8 +390,10 @@ def rereview_deck(deck, prepared, *, on_slide=None):
     flags = []
     slides = zip(deck.slides, prepared.outline.entries, prepared.chunks, strict=True)
     for index, (slide, entry, chunks) in enumerate(slides):
+        confirmed = prepared.confirmed_points(index)
+        confirmation_arg = {"confirmed_points": confirmed} if confirmed else {}
         grade = critique_slide(slide, entry, chunks, slide_index=index, attempt=1,
-                               guidance=prepared.guidance, audience=prepared.audience)
+                               guidance=prepared.guidance, audience=prepared.audience, **confirmation_arg)
         grades.append(grade)
         record_usage({
             "agent": "verdict", "action": "full_deck_slide_verdict", "slide_index": index,
@@ -375,7 +421,7 @@ def write_run_log(path, log):
 
 
 def export_draft(draft, artifacts, log, *, on_rendered=None, selected_source=None, visual_reviews=(),
-                 figures=()):
+                 figures=(), instructor_confirmations=()):
     from hashlib import sha256
     from tempfile import TemporaryDirectory
 
@@ -408,4 +454,4 @@ def export_draft(draft, artifacts, log, *, on_rendered=None, selected_source=Non
     write_run_log(artifacts.log, log)
     write_packet(draft.deck, draft.grades, draft.attempts, artifacts.packet,
                  selected_source=selected_source, visual_reviews=visual_reviews, lesson_review=draft.lesson_review,
-                 image_credits=credits)
+                 image_credits=credits, instructor_confirmations=instructor_confirmations)

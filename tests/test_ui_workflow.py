@@ -270,7 +270,7 @@ def test_streamlit_approval_flow(manager, example_pipeline, monkeypatch):
         await_status(manager, run_id, "awaiting_approval")
         app.run()
         assert not app.exception
-        next(button for button in app.button if button.label == "Approve outline").click().run()
+        next(button for button in app.button if button.label == "Generate PowerPoint").click().run()
         await_status(manager, run_id, "completed")
         app.run()
         assert not app.exception
@@ -324,7 +324,7 @@ def test_streamlit_teaching_instructions_show_questions_and_packet_answers(manag
             element.value for element in app.text
         }
 
-        next(button for button in app.button if button.label == "Approve outline").click().run()
+        next(button for button in app.button if button.label == "Generate PowerPoint").click().run()
         result = await_status(manager, run_id, "completed")
         packet = result.artifacts.packet.read_text(encoding="utf-8")
         assert "## Slide 1: Introduction\n**Content:**\n- Assessment overview" in packet

@@ -1,4 +1,6 @@
 def visual_credit_line(image):
+    if image.get("reuse_confirmed"):
+        return f"- Slide {image['slide_number']}. {image['credit']}. {image['changes']}\n"
     return (f"- Slide {image['slide_number']}. {image['credit']} "
             f"[Original publication](<{image['source_url']}>). "
             f"[License](<{image['license_url']}>). {image['changes']}\n")
@@ -9,7 +11,7 @@ def visual_credit_section(image):
 
 
 def write_packet(deck, verdicts, attempts, path, *, selected_source=None, visual_reviews=(),
-                 full_deck_review=False, lesson_review=None, image_credits=()):
+                 full_deck_review=False, lesson_review=None, image_credits=(), instructor_confirmations=()):
     if len(deck.slides) != len(verdicts):
         raise ValueError(f"{len(deck.slides)} slides but {len(verdicts)} verdicts")
     if len(deck.slides) != len(attempts):
@@ -19,7 +21,8 @@ def write_packet(deck, verdicts, attempts, path, *, selected_source=None, visual
     lines.append(f"# Review Packet: {deck.title}")
     lines.append("")
     if selected_source is not None:
-        lines.extend(["## Selected source PDF", selected_source.filename,
+        label = "Selected source PowerPoint" if selected_source.extractor == "pptx" else "Selected source PDF"
+        lines.extend([f"## {label}", selected_source.filename,
                       f"Text extractor `{selected_source.extractor}`",
                       f"SHA-256 fingerprint `{selected_source.sha256}`", ""])
         for warning in selected_source.warnings:
@@ -62,18 +65,22 @@ def write_packet(deck, verdicts, attempts, path, *, selected_source=None, visual
         lines.append("**Speaker notes:**")
         lines.append(slide.speaker_notes)
         lines.append("")
+        if instructor_confirmations and instructor_confirmations[i]:
+            lines.extend(["**Instructor confirmed:**", *[f"- {point}" for point in instructor_confirmations[i]], ""])
         lines.append("**Citations:**")
         for c in slide.sources:
+            location = f"{c.source}, {c.section}"
+            if c.pages and not c.has_slide_locator:
+                location += f", {c.pages}"
             if not enriched:
-                citation = f"- {c.source}, {c.section}, {c.pages}"
+                citation = f"- {location}"
                 if c.url:
                     citation += f" ([source link]({c.url}))"
                 lines.append(citation)
                 continue
-            label = "Supplemental source" if c.kind == "supplemental" else "Primary CPG"
-            location = f"{c.source}, {c.section}"
-            if c.pages:
-                location += f", {c.pages}"
+            label = "Supplemental source" if c.kind == "supplemental" else (
+                "Primary source" if c.has_slide_locator else "Primary CPG"
+            )
             if c.url:
                 location += f" ([source link]({c.url}))"
             lines.append(f"- {label}: {location}")

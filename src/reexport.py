@@ -102,13 +102,14 @@ def _paragraph_signature(text_frame):
             for paragraph in text_frame.paragraphs]
 
 
-def _verify_citations_and_notes(original_path, redesigned_path, cue_positions=None):
+def _verify_citations_and_notes(original_path, redesigned_path, cue_positions=None, *, has_references=True):
     original = Presentation(original_path)
     redesigned = Presentation(redesigned_path)
-    old_references = _paragraph_signature(original.slides[-1].placeholders[1].text_frame)
-    new_references = _paragraph_signature(redesigned.slides[-1].placeholders[1].text_frame)
-    if old_references != new_references:
-        raise ValueError("The redesigned references differ from the reviewed presentation.")
+    if has_references:
+        old_references = _paragraph_signature(original.slides[-1].placeholders[1].text_frame)
+        new_references = _paragraph_signature(redesigned.slides[-1].placeholders[1].text_frame)
+        if old_references != new_references:
+            raise ValueError("The redesigned references differ from the reviewed presentation.")
     for number, (old, new) in enumerate(zip(original.slides, redesigned.slides, strict=True), 1):
         old_notes = _paragraph_signature(old.notes_slide.notes_text_frame) if old.has_notes_slide else []
         new_notes = _paragraph_signature(new.notes_slide.notes_text_frame) if new.has_notes_slide else []
@@ -128,7 +129,7 @@ def _retain_image(presentation, staging_path, credit):
     image_path = staging_path / f"retained-{credit['sha256']}"
     image_path.write_bytes(pictures[0].blob)
     return ImagePlacement(slide_number=credit["slide_number"], path=image_path, alt_text=credit["alt_text"],
-                          credit=credit["credit"], source_url=credit["source_url"], key=_figure_key(credit))
+                          credit=credit["credit"], source_url=credit.get("source_url"), key=_figure_key(credit))
 
 
 def validate_exported_figures(path, credits):
@@ -154,6 +155,10 @@ def validate_exported_figures(path, credits):
         for index, record in enumerate(records, 1):
             if "slide_title" in record and slide.shapes.title.text != record["slide_title"]:
                 raise ValueError(f"Slide {number} does not match the approved figure's slide title.")
+            local = record.get("reuse_confirmed") is True
+            if local and (not re.fullmatch(r"[a-f0-9]{64}", record.get("source_sha256", ""))
+                          or record.get("source_url")):
+                raise ValueError(f"Slide {number} is missing local figure provenance.")
             matches = [shape for shape in pictures if sha256(shape.image.blob).hexdigest() == record["sha256"]
                        and shape._element.nvPicPr.cNvPr.get("descr") == record["alt_text"]]
             if len(matches) != 1:
@@ -168,8 +173,9 @@ def validate_exported_figures(path, credits):
                     publisher, creator, license_name = adaptation.groups()
                     approved_text.add(f"{publisher} / {creator} · {license_name}")
             caption = next((shape for shape in captions if shape.text in approved_text
-                            and any(run.hyperlink.address == record["source_url"] and run.text.strip()
-                                    for p in shape.text_frame.paragraphs for run in p.runs)), None)
+                            and any(run.hyperlink.address == record.get("source_url") and run.text.strip()
+                                    for p in shape.text_frame.paragraphs for run in p.runs)
+                            and (local or record.get("source_url"))), None)
             if caption is None:
                 raise ValueError(f"Slide {number} is missing its visible linked figure attribution.")
             captions.remove(caption)
@@ -340,11 +346,12 @@ def reexport_reviewed_deck(output_root, bundle_id, new_id, *, layouts=None, imag
         if authored:
             _preserve_authored_slides(original, deck_path, authored | {len(original.slides)})
         validate_exported_figures(deck_path, combined_credits)
-        _verify_citations_and_notes(original_deck, deck_path, cue_positions)
+        _verify_citations_and_notes(original_deck, deck_path, cue_positions,
+                                    has_references=any(slide.sources for slide in inputs.deck.slides))
         manifest = staging_path / "review-inputs.json"
         write_review_inputs(manifest, deck_path, spec=inputs.spec, outline=inputs.outline, deck=inputs.deck,
                             source=inputs.source, chunks=inputs.chunks, visual_reviews=inputs.visual_reviews,
-                            guidance=inputs.guidance)
+                            guidance=inputs.guidance, instructor_confirmations=inputs.instructor_confirmations)
         packet += (f"\n## Design re-export\n\nThis export uses the approved teaching content and recorded verdicts "
                    f"from `{bundle_id}`. The export applied presentation formatting.\n")
         if prompts_added:

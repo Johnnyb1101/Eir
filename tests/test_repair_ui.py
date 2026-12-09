@@ -78,7 +78,7 @@ def test_current_run_submits_flagged_slide_repair_and_displays_outcome(
             assert page_picker.proto.max_selections == 3
             page_picker.set_value(list(pages))
         else:
-            assert not app.multiselect
+            assert not any(widget.form_id.startswith("slide-repair-") for widget in app.multiselect)
         if show_url:
             control(app.text_input, "Public reference URL (optional)").set_value(reference_url)
         else:

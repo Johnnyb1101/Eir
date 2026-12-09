@@ -87,9 +87,7 @@ def test_ui_attaches_verified_material_only_to_requested_slide(tmp_path, monkeyp
         assert not any(button.label == "Find supplemental references" for button in app.button)
         control(app.text_input, "Topic").set_value("Assessment")
         control(app.text_input, "Audience").set_value("Medics")
-        control(app.radio, "Source").set_value("One selected PDF")
-        control(app.selectbox, "Original PDF").set_value(pdf)
-        control(app.selectbox, "Selected PDF text extractor").set_value("PDFium")
+        control(app.selectbox, "Primary source from library").set_value(pdf)
         control(app.button, "Create outline").click().run()
         run_id = manager.active_id()
         first = wait(lambda state: state.status == "awaiting_approval")
@@ -103,7 +101,7 @@ def test_ui_attaches_verified_material_only_to_requested_slide(tmp_path, monkeyp
         control(app.text_input, "Reference URL (optional)").set_value("https://www.resus.org.uk/library/abcde-approach")
         control(app.button, "Find supplemental references").click().run()
         assert started.wait(8)
-        assert control(app.button, "Approve outline").disabled
+        assert control(app.button, "Generate PowerPoint").disabled
         assert control(app.button, "Check this page").disabled
         with pytest.raises(RunConflict, match="active reference lookup"):
             manager.approve(run_id, first.revision)
@@ -118,7 +116,7 @@ def test_ui_attaches_verified_material_only_to_requested_slide(tmp_path, monkeyp
         app.run()
         assert any("Verified supplemental excerpt" in element.value for element in app.text)
         assert any("Unverified supplemental lead" in element.value for element in app.text)
-        control(app.button, "Approve outline").click().run()
+        control(app.button, "Generate PowerPoint").click().run()
         completed = wait(lambda state: state.status == "completed")
         packet = completed.artifacts.packet.read_text(encoding="utf-8")
         visual_section, _, slide_sections = packet.partition("## Slide 1:")

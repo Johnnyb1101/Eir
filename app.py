@@ -5,7 +5,7 @@ from pathlib import Path
 import streamlit as st
 
 from src.contracts import RequestSpec
-from src.source_pdf import list_source_pdfs
+from src.source_pdf import MAX_SOURCE_BYTES, UploadedSource, list_source_files
 from src.ui_jobs import RunConflict, RunManager
 
 
@@ -15,7 +15,7 @@ RETRIEVAL_STATUS = {
     "PARTLY SOURCED": "Related material and outside leads",
     "UNSOURCED": "No material retrieved",
 }
-SOURCE_LABELS = {"indexed": "Indexed documents", "selected_pdf": "Selected PDF"}
+SOURCE_LABELS = {"indexed": "Indexed documents", "selected_pdf": "Selected source"}
 
 st.set_page_config(page_title="Eir | Training review", page_icon="📋", layout="wide")
 
@@ -58,48 +58,56 @@ def show_flags(flags) -> None:
             st.text(f"Slide {flag.slide_index + 1} · {flag.note}")
 
 
-def show_outline(snapshot) -> None:
+def show_outline(manager: RunManager, snapshot) -> None:
     if snapshot.outline is None:
         return
     st.subheader("Proposed outline")
-    st.caption("Review the timing, objectives, and source locations before approving. Retrieval identifies related material for review.")
-    for index, entry in enumerate(snapshot.outline.entries):
+    st.caption("Check each slide’s timing, objective, teaching points, and supporting passages before generating PowerPoint.")
+    if snapshot.supplemental_message:
+        st.text(snapshot.supplemental_message)
+    busy = review_in_progress(snapshot)
+    for number, entry in enumerate(snapshot.outline.entries, start=1):
+        index = number - 1
         with st.container(border=True):
-            st.text(f"{index + 1}. {entry.title} · {entry.time_minutes} min")
+            st.markdown(f'<span id="outline-slide-{number}"></span>', unsafe_allow_html=True)
+            st.text(f"{number}. {entry.title} · {entry.time_minutes} min")
             st.text(entry.objective)
             if entry.reveal_prompts:
                 st.text("Questions to ask before revealing the answers")
-                for number, prompt in enumerate(entry.reveal_prompts, start=1):
-                    st.text(f"{number}. {prompt}")
+                for question_number, prompt in enumerate(entry.reveal_prompts, start=1):
+                    st.text(f"{question_number}. {prompt}")
             if entry.required_points:
                 st.text("Required points to cover")
                 for point in entry.required_points:
                     st.text(f"• {point}")
             evidence = snapshot.sources[index] if index < len(snapshot.sources) else None
             if evidence is not None and evidence.teaching_points:
-                if evidence.primary_gap:
-                    st.warning("This slide still needs evidence from the selected guideline for a guideline-specific claim.")
                 if evidence.blocked:
                     st.text("Evidence gaps to resolve")
-                with st.expander("Teaching points and supporting passages", expanded=evidence.blocked):
-                    for point in evidence.teaching_points:
+                with st.expander("Teaching points and supporting passages",
+                                 expanded=evidence.blocked or any(point.confirmed for point in evidence.teaching_points)):
+                    for point_number, point in enumerate(evidence.teaching_points, start=1):
                         st.text(point.point)
-                        if point.gap:
+                        if point.confirmed:
+                            st.caption("Instructor confirmed this point as written.")
+                        if point.blocked:
                             st.warning(point.gap)
+                            show_gap_actions(manager, snapshot, number, point_number, point, busy)
                         for passage in point.passages:
-                            role = "Primary guideline" if passage.primary else "Supplemental reference"
-                            location = f" · p. {passage.pages}" if passage.pages else f" · {passage.section}"
+                            role = "Primary source" if passage.primary else "Supplemental reference"
+                            location = source_location(passage.section, passage.pages)
                             st.text(f"{role} · {passage.source}{location}\n{passage.excerpt}")
+                            if passage.url:
+                                st.link_button("Open source passage", passage.url)
             if evidence is not None or entry.outside_sources:
                 label = RETRIEVAL_STATUS.get(evidence.state, "Source details") if evidence else "Outside source leads"
                 with st.expander(label):
                     if evidence is not None:
                         for source in evidence.retrieved:
-                            st.text(f"{source.source} · {source.section} · p. {source.pages}")
+                            st.text(source.source + source_location(source.section, source.pages))
                         for source in evidence.supplemental:
-                            location = f"{source.section} · PDF page {source.pages}" if source.pages else source.section
                             label = "Local reference excerpt" if source.pages and not source.url else "Verified supplemental excerpt"
-                            st.text(f"{label} · {source.source} · {location}")
+                            st.text(f"{label} · {source.source}" + source_location(source.section, source.pages))
                             if source.excerpt:
                                 st.text(source.excerpt)
                             if source.url:
@@ -114,6 +122,76 @@ def show_outline(snapshot) -> None:
                         st.text("Outside source leads to check")
                         for lead in entry.outside_sources:
                             st.text(lead)
+            reviewed = number in snapshot.reviewed_slides
+            checked = st.checkbox(
+                "Reviewed", value=reviewed, key=f"reviewed-{snapshot.id}-{snapshot.revision}-{number}",
+                disabled=busy,
+                help="Mark this slide reviewed after checking its teaching points and source passages.",
+            )
+            if checked != reviewed:
+                try:
+                    manager.mark_slide_reviewed(snapshot.id, snapshot.revision, number, checked)
+                except (RunConflict, KeyError, ValueError) as error:
+                    show_error(error)
+                    return
+                st.rerun()
+
+
+def source_location(section: str, pages: str) -> str:
+    parts = [section] if section else []
+    if pages and not section.lower().startswith("slide "):
+        parts.append(f"p. {pages}")
+    return " · " + " · ".join(parts) if parts else ""
+
+
+def show_gap_actions(manager: RunManager, snapshot, slide, point_number, point, busy) -> None:
+    key = f"{snapshot.id}-{snapshot.revision}-{slide}-{point_number}"
+    reviewed, passage, revision, removal = st.columns(4)
+    with reviewed:
+        confirmed = st.button("Correct as written", key=f"confirm-{key}", disabled=busy,
+                              help="Attest to this wording using your own knowledge or guideline review. No upload is required.")
+    sources = snapshot.source_options
+    with passage, st.popover("Use a source passage", disabled=busy or not sources):
+        if sources:
+            source_index = st.selectbox(
+                "Source document", range(len(sources)),
+                format_func=lambda index: sources[index][0], key=f"passage-source-{key}",
+            )
+            name, count = sources[source_index]
+            pages = st.multiselect(
+                "Slides to check" if name.lower().endswith(".pptx") else "Pages to check",
+                range(1, count + 1), max_selections=3, key=f"passage-pages-{key}-{source_index}",
+            )
+            use_passage = st.button("Check these passages", disabled=not pages, key=f"use-passage-{key}")
+        else:
+            use_passage = False
+    with revision, st.popover("Revise and recheck", disabled=busy):
+        with st.form(f"edit-point-{key}"):
+            text = st.text_area("Revised wording", value=point.point, max_chars=2000)
+            revise = st.form_submit_button("Check revised wording")
+    with removal:
+        required = len(snapshot.outline.entries[slide - 1].required_points)
+        remove = st.button("Remove this point", key=f"remove-{key}", disabled=busy or point_number > required,
+                           help="An optional teaching point can be removed. An objective or question can be revised.")
+    args = (snapshot.id, snapshot.revision, slide, point_number)
+    try:
+        if confirmed:
+            manager.confirm_point(*args)
+        elif use_passage:
+            manager.use_outline_passage(*args, source_index, tuple(pages))
+        elif revise:
+            if not text.strip():
+                st.warning("Enter the revised wording before checking this point.")
+                return
+            manager.revise_outline_point(*args, text=text.strip())
+        elif remove:
+            manager.revise_outline_point(*args)
+        else:
+            return
+    except (RunConflict, KeyError, ValueError, OSError) as error:
+        show_error(error)
+        return
+    st.rerun()
 
 
 def review_in_progress(snapshot) -> bool:
@@ -121,12 +199,10 @@ def review_in_progress(snapshot) -> bool:
 
 
 def show_supplemental_lookup(manager: RunManager, snapshot, provider) -> None:
-    if snapshot.status != "awaiting_approval" or snapshot.source_extractor is None or provider != "anthropic":
+    if snapshot.status != "awaiting_approval" or snapshot.source_extractor is None or provider not in {"anthropic", "openai"}:
         return
     st.subheader("Supplemental references")
-    st.caption("Anthropic uses the slide’s title, objective, and any public reference URL you enter. Review the verified excerpts against the slide’s teaching points.")
-    if snapshot.supplemental_message:
-        st.text(snapshot.supplemental_message)
+    st.caption("Eir uses the slide’s title and objective to look for supporting passages. Review any excerpts against the slide’s teaching points.")
     busy = review_in_progress(snapshot)
     with st.form(f"supplemental-{snapshot.id}-{snapshot.revision}"):
         slide = st.selectbox(
@@ -149,21 +225,27 @@ def show_review(manager: RunManager, snapshot) -> None:
     if snapshot.status != "awaiting_approval":
         return
     st.subheader("Review decision")
-    st.caption("Approval starts slide generation. Revision asks for a new outline. Discard closes this run.")
+    st.caption("Generate PowerPoint after reviewing the outline. Request revision to propose a new outline.")
     if snapshot.outline_blocked:
-        st.warning("Resolve the evidence gaps before approving. Add a relevant source excerpt or request an outline revision.")
+        count = snapshot.evidence_gap_count
+        st.warning(f"Resolve {count} evidence {'gap' if count == 1 else 'gaps'} before generating.")
+        for number, evidence in enumerate(snapshot.sources, start=1):
+            if evidence.blocked:
+                st.markdown(f"[Review slide {number}](#outline-slide-{number})")
     busy = review_in_progress(snapshot)
     with st.form(f"review-{snapshot.id}-{snapshot.revision}"):
+        visual_selections = show_visual_candidates(snapshot, busy)
         feedback = st.text_area(
             "Revision feedback",
             placeholder="Describe what should change in the outline",
             key=f"feedback-{snapshot.id}-{snapshot.revision}",
         )
-        image_record = st.text_input("Verified figure record (optional)",
-                                     help="Path to a local JSON record for figures assigned to this outline.")
+        with st.expander("Use a verified figure record"):
+            image_record = st.text_input("Verified figure record (optional)",
+                                         help="Path to a local JSON record for figures assigned to this outline.")
         approve, revise, discard = st.columns(3)
         with approve:
-            approved = st.form_submit_button("Approve outline", type="primary", use_container_width=True,
+            approved = st.form_submit_button("Generate PowerPoint", type="primary", use_container_width=True,
                                               disabled=busy or snapshot.outline_blocked)
         with revise:
             revised = st.form_submit_button("Request revision", use_container_width=True,
@@ -173,10 +255,12 @@ def show_review(manager: RunManager, snapshot) -> None:
                                              disabled=busy)
     try:
         if approved:
+            options = {}
             if image_record.strip():
-                manager.approve(snapshot.id, snapshot.revision, image_record=image_record.strip())
-            else:
-                manager.approve(snapshot.id, snapshot.revision)
+                options["image_record"] = image_record.strip()
+            if visual_selections:
+                options["visual_selections"] = visual_selections
+            manager.approve(snapshot.id, snapshot.revision, **options)
         elif revised:
             if not feedback.strip():
                 st.warning("Enter feedback before requesting a revision.")
@@ -192,8 +276,36 @@ def show_review(manager: RunManager, snapshot) -> None:
     st.rerun()
 
 
+def show_visual_candidates(snapshot, busy) -> tuple[str, ...]:
+    if not snapshot.visual_candidates:
+        return ()
+    st.subheader("Proposed visuals")
+    st.caption("Review the original and choose up to one visual per slide.")
+    selected = []
+    for candidate in snapshot.visual_candidates:
+        entry = snapshot.outline.entries[candidate.slide_number - 1]
+        with st.container(border=True):
+            st.text(f"Slide {candidate.slide_number} · {entry.title}")
+            st.text(f"{candidate.source_name} · {candidate.source_location}")
+            st.caption(candidate.reuse_status)
+            if candidate.preview:
+                st.image(candidate.preview, caption=candidate.description, width=420)
+            for finding in candidate.findings:
+                st.text(finding)
+            for uncertainty in candidate.uncertainties:
+                st.text(f"Uncertainty · {uncertainty}")
+            if candidate.preview and st.checkbox(
+                "Include this visual. I have confirmed permission to reuse it.",
+                key=f"visual-{snapshot.id}-{snapshot.revision}-{candidate.id}", disabled=busy,
+            ):
+                selected.append(candidate.id)
+    return tuple(selected)
+
+
 def show_outline_pages(manager, snapshot):
-    if not any(source.teaching_points for source in snapshot.sources):
+    if not snapshot.source_pages or snapshot.source_extractor == "pptx" or not any(
+        source.teaching_points for source in snapshot.sources
+    ):
         return
     with st.expander("Add pages from the selected PDF"):
         with st.form(f"add-outline-pages-{snapshot.id}-{snapshot.revision}"):
@@ -202,8 +314,6 @@ def show_outline_pages(manager, snapshot):
             pages = st.multiselect("Additional PDF pages", range(1, snapshot.source_pages + 1),
                                    max_selections=3, disabled=busy)
             add = st.form_submit_button("Check the selected pages", disabled=busy)
-        if snapshot.supplemental_message:
-            st.text(snapshot.supplemental_message)
         if add:
             try:
                 manager.add_outline_pages(snapshot.id, snapshot.revision, slide, pages)
@@ -214,7 +324,7 @@ def show_outline_pages(manager, snapshot):
 
 
 def show_visual_review(manager: RunManager, snapshot, visual_config) -> None:
-    if snapshot.source_extractor is None or snapshot.source_pages < 1:
+    if snapshot.source_extractor in (None, "pptx") or snapshot.source_pages < 1:
         return
     st.subheader("Optional page check")
     st.caption("An AI checks one original PDF page at a time. Its notes are unreviewed and do not replace the extracted text.")
@@ -279,7 +389,8 @@ def show_slide_repair(manager: RunManager, snapshot, provider) -> None:
         return
 
     flagged_slides = snapshot.repair_targets
-    selected_pdf = snapshot.source_extractor is not None
+    selected_source = snapshot.source_extractor is not None
+    source_is_presentation = snapshot.source_extractor == "pptx"
 
     def slide_label(number):
         if snapshot.outline is None:
@@ -296,15 +407,15 @@ def show_slide_repair(manager: RunManager, snapshot, provider) -> None:
                                       help="The existing learning objective and timing still apply.")
         notes_only = st.checkbox("Edit speaker notes only", help="Keep the current title and bullets.")
         page_numbers = ()
-        if selected_pdf and snapshot.source_pages and snapshot.repair_pages_available:
+        if selected_source and snapshot.source_pages and snapshot.repair_pages_available:
             page_numbers = tuple(st.multiselect(
-                "Additional CPG PDF pages (optional)",
+                "Additional source slides (optional)" if source_is_presentation else "Additional CPG PDF pages (optional)",
                 range(1, snapshot.source_pages + 1),
                 max_selections=3,
-                help="Select up to three original PDF pages to include in the repair.",
+                help="Select up to three source locations to include in the repair.",
             ))
         reference_url = ""
-        if selected_pdf and provider == "anthropic":
+        if selected_source and provider == "anthropic":
             reference_url = st.text_input(
                 "Public reference URL (optional)",
                 max_chars=500,
@@ -362,7 +473,7 @@ def show_run(manager: RunManager, run_id: str, visual_config, provider) -> str |
     st.text(f"Status: {status_label}")
     st.text(f"Source: {snapshot.source_name or 'Indexed documents'}")
     if snapshot.reference_names:
-        st.text("Additional reference PDFs · " + ", ".join(snapshot.reference_names))
+        st.text("Supporting references · " + ", ".join(snapshot.reference_names))
     if snapshot.source_extractor is not None:
         st.text(f"Text extractor: {snapshot.source_extractor}")
     for warning in snapshot.source_warnings:
@@ -376,7 +487,7 @@ def show_run(manager: RunManager, run_id: str, visual_config, provider) -> str |
             text=f"{progress_label}: {snapshot.completed_slides} of {snapshot.total_slides}",
         )
     if snapshot.status == "awaiting_approval":
-        show_outline(snapshot)
+        show_outline(manager, snapshot)
         show_supplemental_lookup(manager, snapshot, provider)
         show_outline_pages(manager, snapshot)
     show_visual_review(manager, snapshot, visual_config)
@@ -418,7 +529,7 @@ def request_form(manager: RunManager, *, disabled: bool, source_folder: str) -> 
         folder = OUTPUT_ROOT.parent / folder
     source_error = None
     try:
-        source_paths = list_source_pdfs(folder)
+        source_paths = list_source_files(folder)
     except (OSError, ValueError) as error:
         source_paths = ()
         source_error = str(error)
@@ -426,6 +537,7 @@ def request_form(manager: RunManager, *, disabled: bool, source_folder: str) -> 
         saved_sources = {run.id: run.title for run in manager.history() if run.rereview_available}
     except OSError:
         saved_sources = {}
+    source_form = st.session_state.get("source_form", 0)
     with st.form("new-request", clear_on_submit=False):
         topic = st.text_input("Topic", placeholder="e.g. Blunt abdominal trauma assessment", disabled=disabled)
         audience = st.text_input("Audience", placeholder="e.g. Combat medics", disabled=disabled)
@@ -437,58 +549,67 @@ def request_form(manager: RunManager, *, disabled: bool, source_folder: str) -> 
             placeholder="e.g. On the final practice slide, ask two questions before revealing the answers.",
             help="Request question-first slides anywhere in the lesson. Check the proposed questions before approving.",
         )
-        source_mode = st.radio(
-            "Source", ("Indexed documents", "One selected PDF"),
-            disabled=disabled, horizontal=True,
+        st.markdown("**Primary source**")
+        st.caption("Upload one PDF or PowerPoint, or select one from the library. With no source selected, Eir searches indexed documents.")
+        primary_upload = st.file_uploader(
+            "Upload primary source", type=["pdf", "pptx"], max_upload_size=MAX_SOURCE_BYTES // (1024 * 1024),
+            disabled=disabled, key=f"primary-upload-{source_form}",
         )
-        selected_source = st.selectbox(
-            "Original PDF", source_paths, format_func=lambda path: path.name,
-            index=None, disabled=disabled or not source_paths,
-            help="Choose a PDF from the configured source folder for a direct-source run.",
+        library_source = st.selectbox(
+            "Primary source from library", source_paths, format_func=lambda path: path.name,
+            index=None, disabled=disabled or not source_paths, key=f"primary-library-{source_form}",
         )
-        source_extractor = st.selectbox(
-            "Selected PDF text extractor", ("pypdf", "PDFium"),
-            disabled=disabled,
-            help="Used for the original PDF and any local references in this run. PDFium is an opt-in extraction pilot.",
+        st.markdown("**Supporting references (optional)**")
+        uploaded_references = st.file_uploader(
+            "Upload supporting references", type=["pdf", "pptx"], accept_multiple_files=True,
+            max_upload_size=MAX_SOURCE_BYTES // (1024 * 1024), disabled=disabled, key=f"references-upload-{source_form}",
         )
-        reference_paths = ()
-        if source_paths:
-            reference_paths = st.multiselect(
-                "Additional reference PDFs (optional)", source_paths, format_func=lambda path: path.name,
-                disabled=disabled, help="For One selected PDF, choose other documents from the source folder.",
-            )
+        library_references = st.multiselect(
+            "Supporting references from library", source_paths, format_func=lambda path: path.name,
+            disabled=disabled or not source_paths, key=f"references-library-{source_form}",
+        )
         reference_bundle_id = None
         if saved_sources:
             reference_bundle_id = st.selectbox(
                 "Reuse verified outside references (optional)", tuple(saved_sources),
                 format_func=lambda run_id: f"{saved_sources[run_id]} · {run_id}",
-                index=None, disabled=disabled,
-                help="For selected PDFs, reuse verified excerpts from a saved run with the same original PDF.",
+                index=None, disabled=disabled, key=f"references-saved-{source_form}",
+                help="Reuse verified excerpts from a saved run with the same primary source.",
             )
         submitted = st.form_submit_button("Create outline", type="primary", disabled=disabled)
     if source_error:
-        st.warning(f"Source folder is unavailable: {source_error}. Indexed documents remain available.")
+        st.warning(f"Source library is unavailable. {source_error}. You can upload material or use indexed documents.")
     elif not source_paths:
-        st.info("No PDFs are available in the source folder. Indexed documents remain available.")
+        st.info("The source library has no PDF or PowerPoint files. You can upload material or use indexed documents.")
     if not submitted:
         return
     if not topic.strip() or not audience.strip():
         st.warning("Enter a topic and audience.")
         return
-    if source_mode == "One selected PDF" and selected_source is None:
-        st.warning("Choose an available PDF before creating a direct-source outline.")
+    if primary_upload is not None and library_source is not None:
+        st.warning("Use one primary source. Clear the library selection or remove the upload.")
         return
-    if source_mode == "Indexed documents" and (reference_paths or reference_bundle_id):
-        st.warning("Choose One selected PDF to use additional reference PDFs or saved excerpts.")
+    if primary_upload is None and library_source is None and (
+        uploaded_references or library_references or reference_bundle_id
+    ):
+        st.warning("Choose a primary source before adding supporting references.")
         return
     try:
         spec = RequestSpec(
             topic=topic.strip(), audience=audience.strip(), duration_minutes=int(duration),
             teaching_instructions=teaching_instructions.strip(),
         )
-        if source_mode == "One selected PDF":
+        if primary_upload is not None or library_source is not None:
+            selected_source = (
+                UploadedSource(primary_upload.name, primary_upload.getvalue())
+                if primary_upload is not None else library_source
+            )
+            reference_paths = (
+                *library_references,
+                *(UploadedSource(upload.name, upload.getvalue()) for upload in uploaded_references),
+            )
             st.session_state.selected_run_id = manager.start(
-                spec, source_path=selected_source, source_extractor=source_extractor.lower(),
+                spec, source_path=selected_source, source_extractor="auto",
                 reference_bundle_id=reference_bundle_id,
                 reference_paths=reference_paths,
             )
@@ -497,6 +618,7 @@ def request_form(manager: RunManager, *, disabled: bool, source_folder: str) -> 
     except (RunConflict, ValueError, OSError) as error:
         show_error(error)
         return
+    st.session_state.source_form = source_form + 1
     st.rerun()
 
 

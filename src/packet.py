@@ -1,5 +1,12 @@
+def visual_credit_section(image):
+    return (f"\n## Image credit\n\n"
+            f"- Slide {image['slide_number']}. {image['credit']} "
+            f"[Original publication](<{image['source_url']}>). "
+            f"[License](<{image['license_url']}>). {image['changes']}\n")
+
+
 def write_packet(deck, verdicts, attempts, path, *, selected_source=None, visual_reviews=(),
-                 full_deck_review=False, lesson_review=None):
+                 full_deck_review=False, lesson_review=None, image_credit=None):
     if len(deck.slides) != len(verdicts):
         raise ValueError(f"{len(deck.slides)} slides but {len(verdicts)} verdicts")
     if len(deck.slides) != len(attempts):
@@ -70,5 +77,7 @@ def write_packet(deck, verdicts, attempts, path, *, selected_source=None, visual
                 lines.append(f"- {p}")
         lines.append("")
     text = "\n".join(lines)
+    if image_credit is not None:
+        text += "\n" + visual_credit_section(image_credit)
     with open(path, "w", encoding="utf-8") as f:
         f.write(text)

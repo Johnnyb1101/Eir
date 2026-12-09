@@ -31,4 +31,16 @@ Use **Fix and re-review** for a flagged slide. Suggest a revised title when the 
 
 Use **Full-deck re-review** on an eligible completed selected-PDF run, either in the current panel or in **Completed run history**. Eir uses the saved approved outline, verified excerpts, and the exact saved PowerPoint to review each teaching slide through the configured model. The pinned PDF stays primary and saved page-check notes stay in their separate section. A completed review publishes a new packet and audit log with a copy of the same PowerPoint. Keep `output/.review-inputs/` if you want to reopen saved inputs after restarting Eir.
 
+### Re-export a reviewed PowerPoint
+
+Re-export a saved run to apply the current PowerPoint design using its existing outline, slides, references, and speaker notes. The command creates a separate bundle with its own deck fingerprint and an audit entry linking back to the original run. It uses the saved verdicts and makes no model calls.
+
+For the approved trauma benchmark, select the facility comparison on slide 6, the verified FAST figure on slide 7, and the readback layout on slide 15. Choose a fresh destination ID if you repeat this command.
+
+```powershell
+.\venv\Scripts\python.exe -m src.reexport 20261208-185902-92414803a203 benchmark-powerpoint-design --layout 6:comparison --layout 15:readback --image-record assets/fast-morisons-pouch.json
+```
+
+The `--layout` options apply to one-based teaching slide numbers. A comparison requires two bullets and a readback requires three. An optional local image record binds a figure to its intended slide title and records its checksum, source, attribution, and license. The packaged FAST figure illustrates free fluid in the published case. [Published figure](https://pocusjournal.com/article/2016-01-03p13-14/douglas-et-al-figure-1/)
+
 If generation fails, the run panel shows where it stopped and `partial-usage.json` records the events collected so far. Each new run gets its own directory under `output/runs/`. Completed files stay available after restarting the app. Keep this local preview to one operator at a time.

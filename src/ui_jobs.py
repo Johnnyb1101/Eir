@@ -689,7 +689,10 @@ class RunManager:
                                       passed=passed, deck_sha256=expected_sha))
                 write_packet(draft.deck, draft.grades, draft.attempts, staged.packet,
                              selected_source=run.selected_source, visual_reviews=run.snapshot.visual_reviews,
-                             full_deck_review=True, lesson_review=draft.lesson_review)
+                             full_deck_review=True, lesson_review=draft.lesson_review,
+                             image_credit=next((event.get("image") for event in reversed(run.log)
+                                                if event.get("action") == "powerpoint_design_reexport"
+                                                and event.get("deck_sha256") == expected_sha), None))
                 write_run_log(staged.log, run.log)
                 self._publish_review_bundle(run, draft, run.prepared, staged.deck, run.directory,
                                             inputs_required=True)

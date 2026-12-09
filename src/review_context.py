@@ -126,9 +126,19 @@ def _validate_presentation(deck, deck_bytes):
         body = reference.placeholders[1].text_frame
         _require(bool(model.bullets))
         body.text = model.bullets[0]
+        first_bullet = body.text
         for bullet in model.bullets[1:]:
             body.add_paragraph().text = bullet
-        _require(slide.placeholders[1].text == body.text)
+        actual_body = slide.placeholders[1].text_frame
+        continuations = [shape for shape in slide.shapes if shape.name == "Eir teaching continuation"]
+        if continuations:
+            _require(len(continuations) == 1 and len(model.bullets) == 2)
+            continuation = continuations[0].text_frame
+            _require(actual_body.text == first_bullet and continuation.text == body.paragraphs[-1].text)
+            actual_text = f"{actual_body.text}\n{continuation.text}"
+        else:
+            actual_text = actual_body.text
+        _require(actual_text == body.text)
         notes = reference.notes_slide.notes_text_frame
         notes.text = model.speaker_notes
         actual_notes = slide.notes_slide.notes_text_frame

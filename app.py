@@ -72,6 +72,20 @@ def show_outline(snapshot) -> None:
                 for point in entry.required_points:
                     st.text(f"• {point}")
             evidence = snapshot.sources[index] if index < len(snapshot.sources) else None
+            if evidence is not None and evidence.teaching_points:
+                if evidence.primary_gap:
+                    st.warning("This slide still needs supporting evidence from the selected guideline.")
+                if evidence.blocked:
+                    st.text("Evidence gaps to resolve")
+                with st.expander("Teaching points and supporting passages", expanded=evidence.blocked):
+                    for point in evidence.teaching_points:
+                        st.text(point.point)
+                        if point.gap:
+                            st.warning(point.gap)
+                        for passage in point.passages:
+                            role = "Primary guideline" if passage.primary else "Supplemental reference"
+                            location = f" · p. {passage.pages}" if passage.pages else f" · {passage.section}"
+                            st.text(f"{role} · {passage.source}{location}\n{passage.excerpt}")
             if evidence is not None or entry.outside_sources:
                 label = RETRIEVAL_STATUS.get(evidence.state, "Source details") if evidence else "Outside source leads"
                 with st.expander(label):
@@ -131,6 +145,8 @@ def show_review(manager: RunManager, snapshot) -> None:
         return
     st.subheader("Review decision")
     st.caption("Approval starts slide generation. Revision asks for a new outline. Discard closes this run.")
+    if snapshot.outline_blocked:
+        st.warning("Resolve the evidence gaps before approving. Add a page or request an outline revision.")
     busy = review_in_progress(snapshot)
     with st.form(f"review-{snapshot.id}-{snapshot.revision}"):
         feedback = st.text_area(
@@ -141,7 +157,7 @@ def show_review(manager: RunManager, snapshot) -> None:
         approve, revise, discard = st.columns(3)
         with approve:
             approved = st.form_submit_button("Approve outline", type="primary", use_container_width=True,
-                                             disabled=busy)
+                                              disabled=busy or snapshot.outline_blocked)
         with revise:
             revised = st.form_submit_button("Request revision", use_container_width=True,
                                             disabled=busy)
@@ -164,6 +180,27 @@ def show_review(manager: RunManager, snapshot) -> None:
         show_error(error)
         return
     st.rerun()
+
+
+def show_outline_pages(manager, snapshot):
+    if not any(source.teaching_points for source in snapshot.sources):
+        return
+    with st.expander("Add pages from the selected PDF"):
+        with st.form(f"add-outline-pages-{snapshot.id}-{snapshot.revision}"):
+            busy = review_in_progress(snapshot)
+            slide = st.selectbox("Slide to check", range(1, snapshot.total_slides + 1), disabled=busy)
+            pages = st.multiselect("Additional PDF pages", range(1, snapshot.source_pages + 1),
+                                   max_selections=3, disabled=busy)
+            add = st.form_submit_button("Check the selected pages", disabled=busy)
+        if snapshot.supplemental_message:
+            st.text(snapshot.supplemental_message)
+        if add:
+            try:
+                manager.add_outline_pages(snapshot.id, snapshot.revision, slide, pages)
+            except (RunConflict, ValueError) as error:
+                show_error(error)
+                return
+            st.rerun()
 
 
 def show_visual_review(manager: RunManager, snapshot, visual_config) -> None:
@@ -228,10 +265,10 @@ def show_slide_repair(manager: RunManager, snapshot, provider) -> None:
         st.markdown("**Repair review findings**")
         for finding in snapshot.repair_findings:
             st.text(finding)
-    if snapshot.status == "repairing" or not snapshot.flags or not snapshot.repair_available:
+    if snapshot.status == "repairing" or not snapshot.repair_targets or not snapshot.repair_available:
         return
 
-    flagged_slides = sorted({flag.slide_index + 1 for flag in snapshot.flags})
+    flagged_slides = snapshot.repair_targets
     selected_pdf = snapshot.source_extractor is not None
 
     def slide_label(number):
@@ -245,6 +282,9 @@ def show_slide_repair(manager: RunManager, snapshot, provider) -> None:
             "Correction feedback (optional)",
             placeholder="Describe what should change or what evidence to check",
         )
+        revised_title = st.text_input("Revised slide title (optional)", max_chars=160,
+                                      help="The existing learning objective and timing still apply.")
+        notes_only = st.checkbox("Edit speaker notes only", help="Keep the current title and bullets.")
         page_numbers = ()
         if selected_pdf and snapshot.source_pages and snapshot.repair_pages_available:
             page_numbers = tuple(st.multiselect(
@@ -263,9 +303,11 @@ def show_slide_repair(manager: RunManager, snapshot, provider) -> None:
         requested = st.form_submit_button("Fix and re-review", type="primary")
     if requested:
         try:
+            title_change = {"revised_title": revised_title.strip()} if revised_title.strip() else {}
+            repair_options = {**title_change, **({"notes_only": True} if notes_only else {})}
             manager.repair_slide(
                 snapshot.id, snapshot.revision, slide, feedback.strip(),
-                page_numbers=page_numbers, reference_url=reference_url,
+                page_numbers=page_numbers, reference_url=reference_url, **repair_options,
             )
         except (RunConflict, KeyError, ValueError, OSError) as error:
             show_error(error)
@@ -324,6 +366,7 @@ def show_run(manager: RunManager, run_id: str, visual_config, provider) -> str |
     if snapshot.status == "awaiting_approval":
         show_outline(snapshot)
         show_supplemental_lookup(manager, snapshot, provider)
+        show_outline_pages(manager, snapshot)
     show_visual_review(manager, snapshot, visual_config)
     if snapshot.status == "awaiting_approval":
         show_review(manager, snapshot)
@@ -331,6 +374,16 @@ def show_run(manager: RunManager, run_id: str, visual_config, provider) -> str |
         show_deck_rereview_findings(snapshot.review_verdicts)
     else:
         show_flags(snapshot.flags)
+    if snapshot.lesson_review is not None:
+        st.subheader("Whole-lesson review")
+        if snapshot.lesson_review.status == "passed":
+            st.text("Lesson review passed.")
+        elif snapshot.lesson_review.status == "unavailable":
+            st.warning(snapshot.lesson_review.error or "The lesson review could not finish.")
+        else:
+            for issue in snapshot.lesson_review.issues:
+                location = f"Slide {issue.slide_number}" if issue.slide_number is not None else "Whole lesson"
+                st.text(f"{location} · {issue.message}")
     show_slide_repair(manager, snapshot, provider)
     bundle_id = None
     if snapshot.artifacts is not None:
@@ -357,6 +410,10 @@ def request_form(manager: RunManager, *, disabled: bool, source_folder: str) -> 
     except (OSError, ValueError) as error:
         source_paths = ()
         source_error = str(error)
+    try:
+        saved_sources = {run.id: run.title for run in manager.history() if run.rereview_available}
+    except OSError:
+        saved_sources = {}
     with st.form("new-request", clear_on_submit=False):
         topic = st.text_input("Topic", placeholder="e.g. Blunt abdominal trauma assessment", disabled=disabled)
         audience = st.text_input("Audience", placeholder="e.g. Combat medics", disabled=disabled)
@@ -377,6 +434,14 @@ def request_form(manager: RunManager, *, disabled: bool, source_folder: str) -> 
             disabled=disabled,
             help="Used only with One selected PDF. PDFium is an opt-in text extraction pilot; the default is pypdf.",
         )
+        reference_bundle_id = None
+        if saved_sources:
+            reference_bundle_id = st.selectbox(
+                "Reuse verified outside references (optional)", tuple(saved_sources),
+                format_func=lambda run_id: f"{saved_sources[run_id]} · {run_id}",
+                index=None, disabled=disabled,
+                help="For selected PDFs, reuse the outside excerpts from a saved run for the same PDF.",
+            )
         submitted = st.form_submit_button("Create outline", type="primary", disabled=disabled)
     if source_error:
         st.warning(f"Source folder is unavailable: {source_error}. Indexed documents remain available.")
@@ -396,7 +461,8 @@ def request_form(manager: RunManager, *, disabled: bool, source_folder: str) -> 
         )
         if source_mode == "One selected PDF":
             st.session_state.selected_run_id = manager.start(
-                spec, source_path=selected_source, source_extractor=source_extractor.lower()
+                spec, source_path=selected_source, source_extractor=source_extractor.lower(),
+                reference_bundle_id=reference_bundle_id,
             )
         else:
             st.session_state.selected_run_id = manager.start(spec)

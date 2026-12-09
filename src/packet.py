@@ -1,4 +1,5 @@
-def write_packet(deck, verdicts, attempts, path, *, selected_source=None, visual_reviews=(), full_deck_review=False):
+def write_packet(deck, verdicts, attempts, path, *, selected_source=None, visual_reviews=(),
+                 full_deck_review=False, lesson_review=None):
     if len(deck.slides) != len(verdicts):
         raise ValueError(f"{len(deck.slides)} slides but {len(verdicts)} verdicts")
     if len(deck.slides) != len(attempts):
@@ -28,8 +29,16 @@ def write_packet(deck, verdicts, attempts, path, *, selected_source=None, visual
             lines.append("")
     if full_deck_review:
         lines.extend(["## Full-deck re-review", "Each teaching slide received a fresh verdict on the saved PowerPoint.", ""])
+    if lesson_review is not None:
+        lines.extend(["## Whole-lesson review", f"**Status:** {lesson_review.status.upper()}"])
+        if lesson_review.error:
+            lines.append(f"**Review error:** {lesson_review.error}")
+        for issue in lesson_review.issues:
+            location = f"Slide {issue.slide_number}" if issue.slide_number is not None else "Whole lesson"
+            lines.append(f"- {location} · {issue.category}: {issue.message}")
+        lines.append("")
     for i, (slide, verdict) in enumerate(zip(deck.slides, verdicts)):
-        slide_number = i + 1 if full_deck_review else i
+        slide_number = i + 1
         lines.append(f"## Slide {slide_number}: {slide.title}")
         lines.append("**Content:**")
         for b in slide.bullets:
@@ -41,7 +50,10 @@ def write_packet(deck, verdicts, attempts, path, *, selected_source=None, visual
         lines.append("**Citations:**")
         for c in slide.sources:
             if not enriched:
-                lines.append(f"- {c.source}, {c.section}, {c.pages}")
+                citation = f"- {c.source}, {c.section}, {c.pages}"
+                if c.url:
+                    citation += f" ([source link]({c.url}))"
+                lines.append(citation)
                 continue
             label = "Supplemental source" if c.kind == "supplemental" else "Primary CPG"
             location = f"{c.source}, {c.section}"

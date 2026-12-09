@@ -36,6 +36,32 @@ def passing_lesson_review(_deck, _outline, *, audience):
     return deck_review.LessonReview("passed")
 
 
+@pytest.mark.parametrize(("requirement", "conflict", "blocked"), [
+    ("background", "", False),
+    ("complementary_guidance", "", False),
+    ("cpg_guidance", "", True),
+    ("complementary_guidance", "The sources give incompatible directions for the same role.", True),
+])
+def test_outline_uses_applicable_source_for_each_point(monkeypatch, requirement, conflict, blocked):
+    supplement = dict(SOURCE.as_evidence(PAGE), id="reference-s1", source="Reference", kind="supplemental",
+                      document_sha256="a" * 64)
+    row = check(1, supplement["id"], "Example finding")
+    row.source_requirement = requirement
+    row.gap = conflict
+    objective = row.model_copy(update={"point_number": 2})
+    monkeypatch.setattr(outliner, "generate", lambda *args, **kwargs: planned(row, objective))
+    prepared = pipeline.prepare_outline(SPEC, selected_source=SOURCE, supplemental=[supplement])
+    evidence = prepared.evidence[0]
+    assert evidence.blocked is blocked
+    assert evidence.primary_gap is (requirement == "cpg_guidance")
+    if conflict:
+        assert evidence.teaching_points[0].gap == conflict
+    if not blocked:
+        assert prepared.chunks[0] == [supplement]
+        assert evidence.supplemental[0].excerpt == "Example finding"
+        assert not evidence.retrieved
+
+
 @pytest.mark.parametrize("rows", [
     [check(1, PAGE.id, "Example finding")],
     [check(1, PAGE.id, "Example finding"), check(2, "wrong-page", "Connect the finding")],

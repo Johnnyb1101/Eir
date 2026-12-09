@@ -77,6 +77,17 @@ def list_source_pdfs(folder):
     return tuple(sorted(files, key=lambda path: (path.name.casefold(), path.name)))
 
 
+def reference_evidence(document: SelectedPdf):
+    """Identify reference pages by document content so filenames cannot collide."""
+    return tuple({
+        **document.as_evidence(page),
+        "id": f"reference-{document.sha256}-s{page.number}",
+        "kind": "supplemental",
+        "document_sha256": document.sha256,
+        "text_sha256": sha256(page.text.encode("utf-8")).hexdigest(),
+    } for page in document.pages)
+
+
 def _extract_pypdf(data):
     reader = PdfReader(BytesIO(data))
     if reader.is_encrypted:

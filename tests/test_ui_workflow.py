@@ -2,13 +2,16 @@ import json
 from pathlib import Path
 import sys
 from time import monotonic, sleep
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 
 import pytest
 
+from src import ui_jobs
 from src.agents import critic, outliner, writer
 from src.contracts import Outline, OutlineEntry, RequestSpec, Slide, SlideGrade
 from src.llm import record_usage
+from src.pipeline import PreparedOutline
+from src.source_pdf import SelectedPdf, SourcePage
 from src.ui_jobs import RunConflict, RunManager
 
 
@@ -91,6 +94,64 @@ def test_review_revision_progress_and_saved_run(manager, example_pipeline):
     assert sum(event["agent"] == "writer" for event in events) == 3
     assert manager.active_id() is None
     assert manager.history()[0].flags == result.flags
+
+
+def test_selected_pdf_run_combines_local_and_saved_evidence_across_revisions(manager, tmp_path, monkeypatch):
+    filenames = ("guideline.pdf", "medic-protocol.pdf", "training-reference.pdf")
+    documents = {
+        name: SelectedPdf(name, name, digit * 64,
+                          (SourcePage("page-s1", 1, "Assessment", f"{name} text", f"{name} text"),),
+                          (), "pdfium", 1, b"")
+        for name, digit in zip(filenames, "abc", strict=True)
+    }
+    primary = documents[filenames[0]]
+    saved_chunk = {"id": "saved-reference", "source": "Publisher", "section": "Assessment",
+                   "pages": "", "text": "Verified excerpt", "kind": "supplemental", "url": "https://example.com"}
+    calls = []
+    rechecks = []
+
+    def read_pdf(path, *, extractor):
+        assert extractor == "pdfium"
+        return documents[path.name]
+
+    def prepare(spec, feedback, *, selected_source, supplemental):
+        assert selected_source is primary
+        calls.append((feedback, supplemental))
+        outline = Outline(topic=spec.topic, entries=[
+            OutlineEntry(title="Assessment", objective="Describe the assessment", time_minutes=2),
+        ])
+        return PreparedOutline(outline, (), ([],), evidence_checked=True)
+
+    def recheck(prepared, index, additions):
+        rechecks.append((index, additions))
+        return prepared
+
+    monkeypatch.setattr(ui_jobs, "read_selected_pdf", read_pdf)
+    monkeypatch.setattr(ui_jobs, "prepare_outline", prepare)
+    monkeypatch.setattr(ui_jobs, "recheck_entry", recheck)
+    monkeypatch.setattr(manager, "_load_bundle", lambda _: (
+        None, SimpleNamespace(source=primary, chunks=((saved_chunk,),)),
+    ))
+    spec = RequestSpec(topic="Trauma training", audience="Medics", duration_minutes=2)
+    run_id = manager.start(
+        spec, source_path=tmp_path / filenames[0], source_extractor="pdfium",
+        reference_paths=tuple(tmp_path / name for name in filenames[1:]), reference_bundle_id="saved-run",
+    )
+    first = await_status(manager, run_id, "awaiting_approval")
+    assert first.reference_names == filenames[1:]
+    feedback = "Focus on the initial assessment"
+    manager.revise(run_id, first.revision, feedback)
+    revised = await_status(manager, run_id, "awaiting_approval")
+    (_, evidence), (revision_feedback, revised_evidence) = calls
+    assert revision_feedback == feedback and revised_evidence == evidence
+    assert evidence[0] == saved_chunk
+    assert [chunk["source"] for chunk in evidence[1:]] == list(filenames[1:])
+    assert {chunk["document_sha256"] for chunk in evidence[1:]} == {"b" * 64, "c" * 64}
+    assert len({chunk["id"] for chunk in evidence}) == 3
+    assert all(chunk["kind"] == "supplemental" for chunk in evidence)
+    manager.add_outline_pages(run_id, revised.revision, 1, (1,))
+    manager._executor.submit(lambda: None).result(timeout=5)
+    assert rechecks == [(0, (primary.as_evidence(primary.pages[0]), *evidence))]
 
 
 def test_failed_render_stays_out_of_history(manager, example_pipeline, monkeypatch, tmp_path):

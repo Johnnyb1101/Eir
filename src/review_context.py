@@ -4,6 +4,7 @@ from hashlib import sha256
 from io import BytesIO
 import json
 from pathlib import Path
+import re
 from zipfile import BadZipFile
 
 from pptx import Presentation
@@ -28,6 +29,7 @@ class ReviewInputs:
     chunks: tuple
     visual_reviews: tuple[PageReview, ...]
     deck_sha256: str
+    guidance: tuple[dict, ...] = ()
 
 
 def _digest(value):
@@ -42,6 +44,32 @@ def _require(condition):
 
 def _text(value, *, empty=False):
     _require(isinstance(value, str) and (empty or bool(value.strip())))
+
+
+def _validate_reference(chunk):
+    if not chunk["id"].startswith("reference-"):
+        _text(chunk.get("url"))
+        _require(chunk["url"].startswith("https://"))
+        return
+    fingerprint = chunk.get("document_sha256")
+    _require(isinstance(fingerprint, str) and re.fullmatch(r"[a-f0-9]{64}", fingerprint) is not None)
+    page = chunk["pages"]
+    _require(re.fullmatch(r"[1-9][0-9]*", page) is not None)
+    _require(chunk["id"] == f"reference-{fingerprint}-s{page}" and not chunk.get("url"))
+    _require("text_sha256" in chunk)
+
+
+def _validate_primary(chunk, source):
+    _require(chunk["source"] == source.title and bool(chunk["pages"].strip()))
+    _require(not chunk.get("url") and "document_sha256" not in chunk)
+
+
+def _validate_chunk(chunk):
+    _require(isinstance(chunk, dict))
+    for key in ("id", "source", "text", "section", "pages"):
+        _text(chunk[key], empty=key in {"section", "pages"})
+    if "text_sha256" in chunk:
+        _require(chunk["text_sha256"] == sha256(chunk["text"].encode("utf-8")).hexdigest())
 
 
 def _validate(payload, deck_bytes):
@@ -61,30 +89,36 @@ def _validate(payload, deck_bytes):
     for warning in metadata["warnings"]:
         _text(warning)
     source = SelectedPdf(**{**metadata, "warnings": tuple(metadata["warnings"])}, pages=(), pdf_bytes=b"")
+    guidance = payload.get("guidance", [])
+    _require(isinstance(guidance, list))
+    by_guidance_id = {}
+    for chunk in guidance:
+        _validate_chunk(chunk)
+        _require(chunk.get("kind", "primary") == "primary")
+        _validate_primary(chunk, source)
+        _require(chunk["id"] not in by_guidance_id)
+        by_guidance_id[chunk["id"]] = chunk
     chunks = payload["chunks"]
     _require(isinstance(chunks, list) and len(chunks) == len(deck.slides) == len(outline.entries))
+    legacy_guidance = {}
     for slide, entry, group in zip(deck.slides, outline.entries, chunks, strict=True):
         _require(slide.reveal_prompts == entry.reveal_prompts)
         _require(isinstance(group, list) and bool(group))
         by_id = {}
         for chunk in group:
-            _require(isinstance(chunk, dict))
-            for key in ("id", "source", "text", "section", "pages"):
-                _text(chunk[key], empty=key in {"section", "pages"})
-            if "text_sha256" in chunk:
-                _require(chunk["text_sha256"] == sha256(chunk["text"].encode("utf-8")).hexdigest())
+            _validate_chunk(chunk)
             kind = chunk.get("kind", "primary")
             _require(kind in {"primary", "supplemental"})
             if kind == "primary":
-                _require(chunk["source"] == source.title and bool(chunk["pages"].strip()))
-                _require(not chunk.get("url"))
+                _validate_primary(chunk, source)
+                legacy_guidance.setdefault(chunk["id"], chunk)
+                if chunk["id"] in by_guidance_id:
+                    _require(chunk["text"] == by_guidance_id[chunk["id"]]["text"])
             else:
-                _text(chunk.get("url"))
-                _require(chunk["url"].startswith("https://"))
+                _validate_reference(chunk)
             _require(chunk["id"] not in by_id)
             by_id[chunk["id"]] = chunk
         _require(all(cite in by_id for cite in slide.citations))
-        _require(any(by_id[cite].get("kind", "primary") == "primary" for cite in slide.citations))
         expected = [Citation(chunk_id=cite, source=by_id[cite]["source"],
                             section=by_id[cite]["section"], pages=by_id[cite]["pages"],
                             kind=by_id[cite].get("kind", "primary"),
@@ -112,7 +146,8 @@ def _validate(payload, deck_bytes):
                                      "uncertainties": tuple(item["uncertainties"])}))
     _validate_presentation(deck, deck_bytes)
     return ReviewInputs(spec, outline, deck, source, tuple(tuple(group) for group in chunks),
-                        tuple(reviews), payload["deck_sha256"])
+                        tuple(reviews), payload["deck_sha256"],
+                        tuple(guidance) or tuple(legacy_guidance.values()))
 
 
 def _validate_presentation(deck, deck_bytes):
@@ -203,7 +238,7 @@ def read_review_inputs(path: Path, deck_path: Path) -> ReviewInputs:
 
 
 def write_review_inputs(path, deck_path, *, spec: RequestSpec, outline: Outline,
-                        deck: Deck, source: SelectedPdf, chunks, visual_reviews=()) -> None:
+                        deck: Deck, source: SelectedPdf, chunks, visual_reviews=(), guidance=()) -> None:
     """Validate before writing a self-contained manifest without PDF bytes or paths."""
     try:
         deck_bytes = Path(deck_path).read_bytes()
@@ -214,6 +249,8 @@ def write_review_inputs(path, deck_path, *, spec: RequestSpec, outline: Outline,
                               ("filename", "title", "sha256", "warnings", "extractor", "page_count")},
                    "chunks": groups, "chunks_sha256": _digest(groups),
                    "visual_reviews": [asdict(review) for review in visual_reviews]}
+        if guidance:
+            payload["guidance"] = list(guidance)
         payload = json.loads(json.dumps(payload, ensure_ascii=False, allow_nan=False))
         _validate(payload, deck_bytes)
         Path(path).write_text(json.dumps({"payload": payload, "payload_sha256": _digest(payload)},

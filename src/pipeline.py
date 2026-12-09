@@ -51,6 +51,7 @@ class PreparedOutline:
     pinned_source: bool = False
     evidence_checked: bool = False
     audience: str = ""
+    guidance: tuple[dict, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -69,6 +70,10 @@ class RunArtifacts:
     log: Path
 
 
+def _selected_guidance(selected_source):
+    return tuple(dict(selected_source.as_evidence(page), kind="primary") for page in selected_source.pages)
+
+
 def prepare_outline(spec, feedback=None, *, selected_source=None, supplemental=()):
     from src.agents.outliner import GroundedOutline, outline_deck
 
@@ -76,13 +81,14 @@ def prepare_outline(spec, feedback=None, *, selected_source=None, supplemental=(
         shown = [{**item, "kind": "primary", "full_text": page.text}
                  for item, page in zip(selected_source.outline_evidence(), selected_source.pages, strict=True)]
         outline = outline_deck(spec, [*shown, *supplemental], feedback)
+        available = _selected_guidance(selected_source)
         if not isinstance(outline, GroundedOutline):
-            return _prepare_evidence(outline, shown, selected_source.evidence_for, pinned_source=True,
-                                     audience=spec.audience)
-        available = [dict(selected_source.as_evidence(page), kind="primary") for page in selected_source.pages]
+            prepared = _prepare_evidence(outline, shown, selected_source.evidence_for, pinned_source=True,
+                                         audience=spec.audience)
+            return replace(prepared, guidance=available)
         prepared = _prepare_evidence(Outline(topic=outline.topic, entries=outline.entries), shown,
                                      selected_source.evidence_for, pinned_source=True, audience=spec.audience)
-        prepared = replace(prepared, evidence_checked=True)
+        prepared = replace(prepared, evidence_checked=True, guidance=available)
         for index, assessment in enumerate(outline.coverage):
             prepared = _apply_entry_checks(prepared, index, [*available, *supplemental], assessment)
         return prepared
@@ -98,8 +104,9 @@ def prepare_approved_outline(outline, *, selected_source=None, indexed_source=No
     if (selected_source is None) == (indexed_source is None):
         raise ValueError("Provide exactly one source for the approved outline")
     if selected_source is not None:
-        return _prepare_evidence(outline, selected_source.outline_evidence(),
-                                 selected_source.evidence_for, pinned_source=True, audience=audience)
+        prepared = _prepare_evidence(outline, selected_source.outline_evidence(),
+                                     selected_source.evidence_for, pinned_source=True, audience=audience)
+        return replace(prepared, guidance=_selected_guidance(selected_source))
 
     from src.retrieve import document_sections, entry_query, retrieve
 
@@ -138,6 +145,7 @@ def _apply_entry_checks(prepared, index, available, assessment):
     for row in assessment.checks:
         checks.setdefault(row.point_number, []).append(row)
     points = []
+    primary_gap = False
     for number, point in enumerate((*entry.required_points, entry.objective, *entry.reveal_prompts), 1):
         rows = checks.get(number, [])
         if len(rows) != 1:
@@ -153,6 +161,9 @@ def _apply_entry_checks(prepared, index, available, assessment):
         gap = row.gap.strip()
         if not passages or len(passages) != len(row.passages):
             gap = gap or "The outline review did not supply a verifiable passage for this point."
+        if row.source_requirement == "cpg_guidance" and not any(p.primary for p in passages):
+            primary_gap = True
+            gap = gap or "This recommendation needs an applicable passage from the selected CPG."
         points.append(TeachingPointEvidence(point, tuple(passages) if not gap else (), gap))
 
     verified = {passage.id: passage for point in points for passage in point.passages}
@@ -164,7 +175,7 @@ def _apply_entry_checks(prepared, index, available, assessment):
     primary_passages = tuple(passage for passage in verified.values() if passage.primary)
     state = "PARTLY SOURCED" if verified and outside else "SOURCED" if verified else "UNSOURCED"
     evidence[index] = replace(evidence[index], teaching_points=tuple(points), state=state,
-                              primary_gap=not any(passage.primary for passage in verified.values()),
+                              primary_gap=primary_gap,
                               fabricated=tuple(key for key in requested if key not in by_id),
                               unmatched=tuple(key for key in requested if key in by_id and key not in verified),
                               retrieved=primary_passages,
@@ -175,7 +186,7 @@ def _apply_entry_checks(prepared, index, available, assessment):
 def recheck_entry(prepared, index, added):
     from src.agents.outliner import check_entry
 
-    group = {chunk["id"]: chunk for chunk in (*prepared.chunks[index], *added)}
+    group = {chunk["id"]: chunk for chunk in (*prepared.chunks[index], *added, *prepared.guidance)}
     available = list(group.values())
     assessment = check_entry(prepared.outline.entries[index], available)
     return _apply_entry_checks(prepared, index, available, assessment)
@@ -196,7 +207,7 @@ def attach_supplemental(prepared, slide_index, result, *, primary_candidates=())
         chunks[slide_index] = [*primary, *result.chunks]
         selected = replace(selected, supplemental=tuple(
             EvidenceSource(chunk["id"], chunk["source"], chunk["section"], chunk["pages"],
-                           url=chunk["url"], excerpt=chunk["text"])
+                           url=chunk.get("url"), excerpt=chunk["text"], primary=False)
             for chunk in result.chunks
         ))
     evidence[slide_index] = replace(selected, supplemental_leads=result.leads)
@@ -256,7 +267,8 @@ def build_deck(prepared, *, on_retry=None, on_slide=None, refresh_sources=False)
                     on_retry(attempt, feedback)
                 continue
             slide = candidate.model_copy(update={"reveal_prompts": entry.reveal_prompts.copy()})
-            grade = critique_slide(slide, entry, chunks, slide_index=index, attempt=attempt)
+            grade = critique_slide(slide, entry, chunks, slide_index=index, attempt=attempt,
+                                   guidance=prepared.guidance)
             record_usage({
                 "agent": "verdict", "slide_index": index, "attempt": attempt,
                 "passed": grade.passed, "problems": grade.problems,
@@ -282,13 +294,14 @@ def build_deck(prepared, *, on_retry=None, on_slide=None, refresh_sources=False)
     return DeckDraft(Deck(title=prepared.outline.topic, slides=slides), grades, attempts, tuple(flags))
 
 
-def repair_draft_slide(draft, entry, slide_index, chunks, *, correction, attempt, notes_only=False, audience=""):
+def repair_draft_slide(draft, entry, slide_index, chunks, *, correction, attempt, notes_only=False,
+                       audience="", guidance=()):
     from src.agents.critic import critique_slide
     from src.agents.writer import add_sources, write_slide
 
-    primary_ids = {chunk["id"] for chunk in chunks if chunk.get("kind") != "supplemental"}
-    if not primary_ids:
-        return None, SlideGrade(passed=False, problems=["Add a relevant primary CPG page to repair this slide."])
+    source_ids = {chunk["id"] for chunk in chunks}
+    if not source_ids:
+        return None, SlideGrade(passed=False, problems=["Add a relevant source passage to repair this slide."])
 
     current = draft.deck.slides[slide_index]
     slide = write_slide(entry, chunks, draft.grades[slide_index].problems,
@@ -306,11 +319,11 @@ def repair_draft_slide(draft, entry, slide_index, chunks, *, correction, attempt
         return None, SlideGrade(passed=False, problems=[problem])
     if notes_only and current.reveal_prompts != entry.reveal_prompts:
         return None, SlideGrade(passed=False, problems=["The current questions differ from the approved reveal prompts."])
-    if not primary_ids.intersection(slide.citations):
-        return None, SlideGrade(passed=False, problems=["The revision needs a citation to the primary CPG."])
+    if not source_ids.intersection(slide.citations):
+        return None, SlideGrade(passed=False, problems=["The revision needs a citation to supporting evidence."])
 
     slide = slide.model_copy(update={"reveal_prompts": entry.reveal_prompts.copy()})
-    grade = critique_slide(slide, entry, chunks, slide_index=slide_index, attempt=attempt)
+    grade = critique_slide(slide, entry, chunks, slide_index=slide_index, attempt=attempt, guidance=guidance)
     if not grade.passed:
         return None, grade
 
@@ -333,7 +346,7 @@ def rereview_deck(deck, prepared, *, on_slide=None):
     flags = []
     slides = zip(deck.slides, prepared.outline.entries, prepared.chunks, strict=True)
     for index, (slide, entry, chunks) in enumerate(slides):
-        grade = critique_slide(slide, entry, chunks, slide_index=index, attempt=1)
+        grade = critique_slide(slide, entry, chunks, slide_index=index, attempt=1, guidance=prepared.guidance)
         grades.append(grade)
         record_usage({
             "agent": "verdict", "action": "full_deck_slide_verdict", "slide_index": index,

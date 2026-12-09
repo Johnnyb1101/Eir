@@ -253,8 +253,7 @@ def build_deck(prepared, *, on_retry=None, on_slide=None, refresh_sources=False)
                     on_retry(attempt, None)
                 continue
             problem = _reveal_answer_problem(entry, candidate.bullets)
-            if (prepared.evidence_checked or entry.reveal_prompts) and (
-                candidate.title != entry.title or candidate.time_minutes != entry.time_minutes
+            if (candidate.title != entry.title or candidate.time_minutes != entry.time_minutes
                 or not candidate.bullets or any(not bullet.strip() for bullet in candidate.bullets)
                 or not candidate.speaker_notes.strip()
             ):
@@ -268,7 +267,7 @@ def build_deck(prepared, *, on_retry=None, on_slide=None, refresh_sources=False)
                 continue
             slide = candidate.model_copy(update={"reveal_prompts": entry.reveal_prompts.copy()})
             grade = critique_slide(slide, entry, chunks, slide_index=index, attempt=attempt,
-                                   guidance=prepared.guidance)
+                                   guidance=prepared.guidance, audience=prepared.audience)
             record_usage({
                 "agent": "verdict", "slide_index": index, "attempt": attempt,
                 "passed": grade.passed, "problems": grade.problems,
@@ -323,7 +322,8 @@ def repair_draft_slide(draft, entry, slide_index, chunks, *, correction, attempt
         return None, SlideGrade(passed=False, problems=["The revision needs a citation to supporting evidence."])
 
     slide = slide.model_copy(update={"reveal_prompts": entry.reveal_prompts.copy()})
-    grade = critique_slide(slide, entry, chunks, slide_index=slide_index, attempt=attempt, guidance=guidance)
+    grade = critique_slide(slide, entry, chunks, slide_index=slide_index, attempt=attempt,
+                           guidance=guidance, audience=audience)
     if not grade.passed:
         return None, grade
 
@@ -346,7 +346,8 @@ def rereview_deck(deck, prepared, *, on_slide=None):
     flags = []
     slides = zip(deck.slides, prepared.outline.entries, prepared.chunks, strict=True)
     for index, (slide, entry, chunks) in enumerate(slides):
-        grade = critique_slide(slide, entry, chunks, slide_index=index, attempt=1, guidance=prepared.guidance)
+        grade = critique_slide(slide, entry, chunks, slide_index=index, attempt=1,
+                               guidance=prepared.guidance, audience=prepared.audience)
         grades.append(grade)
         record_usage({
             "agent": "verdict", "action": "full_deck_slide_verdict", "slide_index": index,
@@ -360,34 +361,51 @@ def rereview_deck(deck, prepared, *, on_slide=None):
     return DeckDraft(deck, grades, [1] * len(grades), tuple(flags))
 
 
-def review_draft(draft, outline, *, audience=""):
+def review_draft(draft, outline, *, audience="", teaching_instructions="", figure_credits=()):
     from src.agents.deck_review import review_lesson
 
-    return replace(draft, lesson_review=review_lesson(draft.deck, outline, audience=audience))
+    return replace(draft, lesson_review=review_lesson(
+        draft.deck, outline, audience=audience, teaching_instructions=teaching_instructions,
+        figure_credits=figure_credits,
+    ))
 
 
 def write_run_log(path, log):
     path.write_text(json.dumps(log, indent=2), encoding="utf-8")
 
 
-def export_draft(draft, artifacts, log, *, on_rendered=None, selected_source=None, visual_reviews=()):
+def export_draft(draft, artifacts, log, *, on_rendered=None, selected_source=None, visual_reviews=(),
+                 figures=()):
+    from hashlib import sha256
+    from tempfile import TemporaryDirectory
+
     from src.packet import write_packet
+    from src.reexport import validate_exported_figures
     from src.render import render_deck
+    from src.review_context import validate_exported_presentation
 
-    if any(slide.reveal_prompts for slide in draft.deck.slides):
-        from tempfile import TemporaryDirectory
-
-        from src.review_context import validate_exported_reveals
-
-        with TemporaryDirectory(dir=artifacts.deck.parent) as staging:
-            staged = Path(staging) / artifacts.deck.name
+    images, credits = zip(*figures, strict=True) if figures else ((), ())
+    for credit in credits:
+        expected_title = credit.get("slide_title")
+        if expected_title and draft.deck.slides[credit["slide_number"] - 1].title != expected_title:
+            raise ValueError("The final slide title does not match its approved figure record.")
+    with TemporaryDirectory(dir=artifacts.deck.parent) as staging:
+        staged = Path(staging) / artifacts.deck.name
+        if images:
+            render_deck(draft.deck, staged, images=images)
+        else:
             render_deck(draft.deck, staged)
-            validate_exported_reveals(draft.deck, staged)
-            staged.replace(artifacts.deck)
-    else:
-        render_deck(draft.deck, artifacts.deck)
+        validate_exported_presentation(draft.deck, staged)
+        validate_exported_figures(staged, credits)
+        if credits:
+            log.append({"agent": "eir", "action": "powerpoint_design_reexport",
+                        "time": datetime.now().astimezone().isoformat(timespec="seconds"),
+                        "deck_sha256": sha256(staged.read_bytes()).hexdigest(), "layouts": {},
+                        "image": credits[0], "additional_images": list(credits[1:]), "figure_layout_version": 1})
+        staged.replace(artifacts.deck)
     if on_rendered:
         on_rendered()
     write_run_log(artifacts.log, log)
     write_packet(draft.deck, draft.grades, draft.attempts, artifacts.packet,
-                 selected_source=selected_source, visual_reviews=visual_reviews, lesson_review=draft.lesson_review)
+                 selected_source=selected_source, visual_reviews=visual_reviews, lesson_review=draft.lesson_review,
+                 image_credits=credits)

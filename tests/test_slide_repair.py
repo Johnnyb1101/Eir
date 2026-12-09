@@ -56,7 +56,8 @@ def test_only_passing_repair_replaces_flagged_slide_and_exports_bundle(tmp_path,
         return Slide(title=entry.title, bullets=[correction], speaker_notes="Revised notes",
                      time_minutes=2, citations=[chunk["id"] for chunk in chunks])
 
-    def review(slide, entry, chunks, *, slide_index, attempt, guidance):
+    def review(slide, entry, chunks, *, slide_index, attempt, guidance, audience):
+        assert audience == "Medics"
         assert extra.id in {page["id"] for page in guidance}
         if slide.bullets[0].startswith("Original"):
             passed = slide_index == 2

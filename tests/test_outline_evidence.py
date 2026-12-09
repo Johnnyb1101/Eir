@@ -31,7 +31,7 @@ def planned(*rows):
     return outliner.GroundedOutline(topic=SPEC.topic, entries=[ENTRY], coverage=[assessment(*rows)])
 
 
-def passing_lesson_review(_deck, _outline, *, audience):
+def passing_lesson_review(_deck, _outline, *, audience, teaching_instructions, figure_credits):
     assert audience == SPEC.audience
     return deck_review.LessonReview("passed")
 

@@ -21,6 +21,7 @@ from src.pipeline import (
     DeckDraft, OutlineEvidence, PreparedOutline, RunArtifacts, attach_supplemental, build_deck, export_draft,
     prepare_outline, recheck_entry, repair_draft_slide, rereview_deck, review_draft, write_run_log,
 )
+from src.reexport import figure_credits, load_image_records, restore_standard_figures, validate_exported_figures
 from src.review_context import ReviewInputsError, read_review_inputs, write_review_inputs
 from src.source_pdf import SelectedPdf, SourcePdfError, read_selected_pdf, reference_evidence
 from src.supplemental import find_supplemental_sources, validate_reference_url
@@ -98,6 +99,7 @@ class _Run:
     reference_bundle_id: str | None = None
     reference_paths: tuple[Path, ...] = ()
     retained_references: tuple[dict, ...] = ()
+    figures: tuple = ()
 
 
 _ACTIVE = {"outlining", "awaiting_approval", "generating", "repairing", "rereviewing"}
@@ -231,11 +233,14 @@ class RunManager:
                                    message="Revising the outline.")
             self._executor.submit(self._outline, run, feedback)
 
-    def approve(self, run_id, revision):
+    def approve(self, run_id, revision, *, image_record=None):
         with self._lock:
             run = self._awaiting(run_id, revision)
             if run.snapshot.outline_blocked:
                 raise RunConflict("Resolve the outline evidence gaps before approving.")
+            if image_record is not None:
+                images, credits = load_image_records(image_record, run.prepared.outline)
+                run.figures = tuple(zip(images, credits, strict=True))
             run.log.append(_event("human", "outline_approved", revision=revision))
             run.snapshot = replace(run.snapshot, status="generating",
                                    message=f"Writing slide 1 of {run.snapshot.total_slides}.")
@@ -562,7 +567,7 @@ class RunManager:
                 total = run.snapshot.total_slides
                 message = f"Writing slide {completed + 1} of {total}."
                 if completed == total:
-                    message = "Checking the slides as a complete lesson." if run.prepared.evidence_checked else "Exporting the PowerPoint and review files."
+                    message = "Checking the slides as a complete lesson."
                 flags = run.snapshot.flags + ((flag,) if flag else ())
                 run.snapshot = replace(run.snapshot, completed_slides=completed,
                                        flags=flags, message=message)
@@ -573,14 +578,13 @@ class RunManager:
 
             with capture_usage_log(run.log):
                 draft = build_deck(run.prepared, on_slide=update_progress)
-                if run.prepared.evidence_checked:
-                    draft = self._review_lesson(run, draft)
+                draft = self._review_lesson(run, draft, credits=tuple(credit for _, credit in run.figures))
             stage = "exporting the review files"
             artifacts = _paths(run.directory)
             with TemporaryDirectory(dir=run.directory) as staging:
                 staged = _paths(Path(staging))
                 export_draft(draft, staged, run.log, selected_source=run.selected_source,
-                             visual_reviews=run.snapshot.visual_reviews)
+                             visual_reviews=run.snapshot.visual_reviews, figures=run.figures)
                 saved = self._persist_review_inputs(run, draft, run.prepared, staged.deck, run.directory)
                 staged.deck.replace(artifacts.deck)
                 staged.packet.replace(artifacts.packet)
@@ -595,9 +599,10 @@ class RunManager:
                                    lesson_review=draft.lesson_review)
 
     @staticmethod
-    def _review_lesson(run, draft, outline=None):
+    def _review_lesson(run, draft, outline=None, *, credits=()):
         draft = review_draft(draft, outline if outline is not None else run.prepared.outline,
-                             audience=run.snapshot.spec.audience)
+                             audience=run.snapshot.spec.audience,
+                             teaching_instructions=run.snapshot.spec.teaching_instructions, figure_credits=credits)
         run.log.append(_event("eir", "whole_lesson_review", **asdict(draft.lesson_review)))
         return draft
 
@@ -647,25 +652,28 @@ class RunManager:
             entries[index] = entry
             outline = run.prepared.outline.model_copy(update={"entries": entries})
             prepared = replace(run.prepared, outline=outline, chunks=tuple(prepared_chunks))
-            if prepared.evidence_checked:
-                with capture_usage_log(run.log):
-                    draft = self._review_lesson(run, draft, outline)
             directory = run.directory.with_name(f"{run.directory.name}-repair-{run.snapshot.revision}")
-            audit = [*run.log, _event("verdict", "slide_repaired", slide_index=index, attempt=attempt,
-                                      passed=True, problems=[], previous_bundle=run.snapshot.artifacts.deck.parent.name,
-                                      primary_pages=[chunk["pages"] for chunk in ordered
-                                                     if chunk.get("kind") != "supplemental"])]
             with TemporaryDirectory(dir=run.directory) as staging:
                 bundle = Path(staging) / "bundle"
                 bundle.mkdir()
+                try:
+                    figures = restore_standard_figures(run.snapshot.artifacts.deck, run.log, Path(staging))
+                except ValueError as error:
+                    raise RunConflict(str(error)) from error
+                with capture_usage_log(run.log):
+                    draft = self._review_lesson(run, draft, outline, credits=tuple(credit for _, credit in figures))
+                audit = [*run.log, _event("verdict", "slide_repaired", slide_index=index, attempt=attempt,
+                                          passed=True, problems=[], previous_bundle=run.snapshot.artifacts.deck.parent.name,
+                                          primary_pages=[chunk["pages"] for chunk in ordered
+                                                         if chunk.get("kind") != "supplemental"])]
                 export_draft(draft, _paths(bundle), audit, selected_source=run.selected_source,
-                             visual_reviews=run.snapshot.visual_reviews)
+                             visual_reviews=run.snapshot.visual_reviews, figures=figures)
                 saved = self._publish_review_bundle(run, draft, prepared, _paths(bundle).deck, directory)
         except Exception as error:
             kind = type(error).__name__
             _LOGGER.error("Slide repair failed for Eir run %s slide %s while %s (%s)",
                           run.snapshot.id, slide_number, stage, kind)
-            problem = str(error) if kind == "OpenAIProviderError" else f"Eir stopped while {stage} ({kind})."
+            problem = str(error) if isinstance(error, RunConflict) or kind == "OpenAIProviderError" else f"Eir stopped while {stage} ({kind})."
             self._repair_rejected(run, slide_number, (problem,))
             return
 
@@ -705,6 +713,8 @@ class RunManager:
                 copyfile(run.snapshot.artifacts.deck, staged.deck)
                 if sha256(staged.deck.read_bytes()).hexdigest() != expected_sha:
                     raise ReviewInputsError("The saved PowerPoint changed. Select its matching review bundle.")
+                credits = figure_credits(run.log, expected_sha)
+                validate_exported_figures(staged.deck, credits)
                 stage = "re-reviewing the slides"
                 run.log.append(_event("eir", "full_deck_rereview_started", provider=config["provider"],
                                       model=config["model"], deck_sha256=expected_sha,
@@ -712,8 +722,7 @@ class RunManager:
                                       extractor=run.selected_source.extractor, visual_notes_excluded=True))
                 with capture_usage_log(run.log):
                     draft = rereview_deck(deck, run.prepared, on_slide=update_progress)
-                    if run.prepared.evidence_checked:
-                        draft = self._review_lesson(run, draft)
+                    draft = self._review_lesson(run, draft, credits=credits)
                 stage = "saving the new review files"
                 passed = len(draft.grades) - len(draft.flags)
                 run.log.append(_event("eir", "full_deck_rereview_completed", reviewed=len(draft.grades),
@@ -721,9 +730,7 @@ class RunManager:
                 write_packet(draft.deck, draft.grades, draft.attempts, staged.packet,
                              selected_source=run.selected_source, visual_reviews=run.snapshot.visual_reviews,
                              full_deck_review=True, lesson_review=draft.lesson_review,
-                             image_credit=next((event.get("image") for event in reversed(run.log)
-                                                if event.get("action") == "powerpoint_design_reexport"
-                                                and event.get("deck_sha256") == expected_sha), None))
+                             image_credits=credits)
                 write_run_log(staged.log, run.log)
                 self._publish_review_bundle(run, draft, run.prepared, staged.deck, run.directory,
                                             inputs_required=True)

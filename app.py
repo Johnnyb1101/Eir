@@ -159,6 +159,8 @@ def show_review(manager: RunManager, snapshot) -> None:
             placeholder="Describe what should change in the outline",
             key=f"feedback-{snapshot.id}-{snapshot.revision}",
         )
+        image_record = st.text_input("Verified figure record (optional)",
+                                     help="Path to a local JSON record for figures assigned to this outline.")
         approve, revise, discard = st.columns(3)
         with approve:
             approved = st.form_submit_button("Approve outline", type="primary", use_container_width=True,
@@ -171,7 +173,10 @@ def show_review(manager: RunManager, snapshot) -> None:
                                              disabled=busy)
     try:
         if approved:
-            manager.approve(snapshot.id, snapshot.revision)
+            if image_record.strip():
+                manager.approve(snapshot.id, snapshot.revision, image_record=image_record.strip())
+            else:
+                manager.approve(snapshot.id, snapshot.revision)
         elif revised:
             if not feedback.strip():
                 st.warning("Enter feedback before requesting a revision.")
@@ -181,7 +186,7 @@ def show_review(manager: RunManager, snapshot) -> None:
             manager.discard(snapshot.id, snapshot.revision)
         else:
             return
-    except (RunConflict, KeyError) as error:
+    except (RunConflict, KeyError, OSError, ValueError) as error:
         show_error(error)
         return
     st.rerun()

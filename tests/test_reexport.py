@@ -6,6 +6,7 @@ import pytest
 from PIL import Image
 from pptx import Presentation
 from pptx.enum.shapes import MSO_SHAPE_TYPE
+from pptx.util import Inches
 
 from src import reexport, render
 from src.contracts import Citation, Deck, Outline, OutlineEntry, RequestSpec, Slide, SlideGrade
@@ -103,6 +104,107 @@ def test_reexport_rejects_an_image_on_the_wrong_slide(design_run, tmp_path):
     with pytest.raises(ValueError, match="does not match the approved slide title"):
         reexport.reexport_reviewed_deck(tmp_path, "reviewed", "designed", image_record=image_record)
     assert not (tmp_path / "runs" / "designed").exists()
+
+
+def test_multiple_figures_keep_embedded_bytes_numbered_keys_and_click_order(design_run, tmp_path):
+    _, path = design_run
+    first = json.loads(path.read_text(encoding="utf-8"))
+    second_path = tmp_path / "detail.png"
+    Image.new("RGB", (24, 32), "orange").save(second_path)
+    second = dict(first, filename=second_path.name, sha256=sha256(second_path.read_bytes()).hexdigest(),
+                  alt_text="Numbered detail.", visible_numbers=[1, 2], key={"2": "Side view", "1": "Front view"})
+    path.write_text(json.dumps([first, second]), encoding="utf-8")
+    prompts = tmp_path / "questions.json"
+    prompts.write_text('{"2": ["What does the detail show?"]}', encoding="utf-8")
+    new = reexport.reexport_reviewed_deck(tmp_path, "reviewed", "two", image_record=path, reveal_record=prompts)
+    second_path.unlink()
+    saved = reexport.reexport_reviewed_deck(tmp_path, new.name, "retained")
+    for bundle in (new, saved):
+        presentation = Presentation(bundle / "deck.pptx")
+        slide = presentation.slides[1]
+        images = [s for s in slide.shapes if s.shape_type == MSO_SHAPE_TYPE.PICTURE]
+        assert [sha256(s.image.blob).hexdigest() for s in images] == [first["sha256"], second["sha256"]]
+        by_name = {s.name: s for s in slide.shapes}
+        key = by_name["Eir figure key 2"]
+        assert key.text == "1. Front view\n2. Side view"
+        assert key.left + key.width <= images[1].left
+        assert images[0].top + images[0].height <= images[1].top
+        assert validate_reveal_timing(slide, [by_name["Eir reveal answer 1"].shape_id])
+    manifest = json.loads((saved / "run.json").read_text(encoding="utf-8"))
+    credits = reexport.figure_credits(manifest, manifest[-1]["deck_sha256"])
+    key.text = "1. Front view"
+    presentation.save(saved / "deck.pptx")
+    with pytest.raises(ValueError, match="complete visible numbered figure key"):
+        reexport.validate_exported_figures(saved / "deck.pptx", credits)
+
+
+@pytest.mark.parametrize("numbers,key,message", [
+    ([1, 2], {"1": "First"}, "every declared visible number"),
+    ([1, 1], {"1": "First"}, "every declared visible number"),
+    ([1], {}, "positive number"),
+    (list(range(1, 61)), {str(n): "Example" for n in range(1, 61)}, "does not fit"),
+])
+def test_incomplete_or_unreadable_key_prevents_publication(design_run, tmp_path, numbers, key, message):
+    _, path = design_run
+    data = json.loads(path.read_text(encoding="utf-8"))
+    path.write_text(json.dumps(dict(data, visible_numbers=numbers, key=key)), encoding="utf-8")
+    with pytest.raises(ValueError, match=message):
+        reexport.reexport_reviewed_deck(tmp_path, "reviewed", "rejected", image_record=path)
+    assert not (tmp_path / "runs" / "rejected").exists()
+
+
+def test_legacy_authored_artwork_survives_redesign_on_a_different_slide(design_run, tmp_path):
+    _, path = design_run
+    record = json.loads(path.read_text(encoding="utf-8"))
+    other = dict(record, slide_number=1, slide_title="Compare capabilities")
+    path.write_text(json.dumps([record, other]), encoding="utf-8")
+    bundle = reexport.reexport_reviewed_deck(tmp_path, "reviewed", "authored", image_record=path)
+    manifest = tmp_path / ".review-inputs" / "authored.json"
+    pptx = bundle / "deck.pptx"
+    inputs = read_review_inputs(manifest, pptx)
+    original = Presentation(pptx)
+    custom = original.slides[1].shapes.add_textbox(Inches(9), Inches(3), Inches(0.3), Inches(0.3))
+    custom.name = "Authored overlay"
+    custom.text = "1"
+    original.save(pptx)
+    write_review_inputs(manifest, pptx, spec=inputs.spec, deck=inputs.deck, outline=inputs.outline,
+                        source=inputs.source, chunks=inputs.chunks)
+    audit_path = bundle / "run.json"
+    audit = json.loads(audit_path.read_text(encoding="utf-8"))
+    del audit[-1]["figure_layout_version"]
+    audit[-1]["deck_sha256"] = sha256(pptx.read_bytes()).hexdigest()
+    audit_path.write_text(json.dumps(audit), encoding="utf-8")
+    preserved = reexport.reexport_reviewed_deck(tmp_path, "authored", "kept", layouts={3: "readback"})
+    saved = Presentation(preserved / "deck.pptx")
+    marker, = [s for s in saved.slides[1].shapes if s.name == custom.name]
+    assert (marker.text, marker.left, marker.top, marker.width, marker.height) == (
+        "1", custom.left, custom.top, custom.width, custom.height)
+    with pytest.raises(ValueError, match="manually positioned artwork"):
+        reexport.reexport_reviewed_deck(tmp_path, "kept", "unsafe", layouts={1: "comparison"})
+    with pytest.raises(ValueError, match="original reviewed deck"):
+        reexport.restore_standard_figures(pptx, audit, tmp_path)
+
+
+def test_last_teaching_slide_without_references_requires_separate_exact_captions(design_run, tmp_path):
+    source, records = design_run
+    inputs = read_review_inputs(tmp_path / ".review-inputs" / "reviewed.json", source / "deck.pptx")
+    model = inputs.deck.model_copy(update={"slides": [
+        slide.model_copy(update={"sources": []}) for slide in inputs.deck.slides
+    ]})
+    first = dict(json.loads(records.read_text(encoding="utf-8")), slide_number=3, slide_title="Readback")
+    second = dict(first, alt_text="Second view", credit="Same publisher, different illustrator.")
+    records.write_text(json.dumps([first, second]), encoding="utf-8")
+    images, credits = reexport.load_image_records(records, inputs.outline)
+    saved = tmp_path / "no-references.pptx"
+    render_deck(model, saved, images=images)
+    reexport.validate_exported_figures(saved, credits)
+    presentation = Presentation(saved)
+    assert len(presentation.slides) == 3
+    caption, = [s for s in presentation.slides[2].shapes if s.has_text_frame and s.text == second["credit"]]
+    caption.text_frame.paragraphs[0].runs[0].text = "Wrong illustrator."
+    presentation.save(saved)
+    with pytest.raises(ValueError, match="missing its visible linked figure attribution"):
+        reexport.validate_exported_figures(saved, credits)
 
 
 @pytest.mark.parametrize("position", [0, -1], ids=["teaching", "references"])

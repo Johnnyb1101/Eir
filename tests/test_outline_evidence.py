@@ -31,6 +31,11 @@ def planned(*rows):
     return outliner.GroundedOutline(topic=SPEC.topic, entries=[ENTRY], coverage=[assessment(*rows)])
 
 
+def passing_lesson_review(_deck, _outline, *, audience):
+    assert audience == SPEC.audience
+    return deck_review.LessonReview("passed")
+
+
 @pytest.mark.parametrize("rows", [
     [check(1, PAGE.id, "Example finding")],
     [check(1, PAGE.id, "Example finding"), check(2, "wrong-page", "Connect the finding")],
@@ -57,7 +62,7 @@ def test_selected_run_approves_only_after_page_check_and_saves_lesson_review(mon
         time_minutes=entry.time_minutes, citations=[chunk["id"] for chunk in chunks],
     ))
     monkeypatch.setattr(critic, "critique_slide", lambda *args, **kwargs: SlideGrade(passed=True))
-    monkeypatch.setattr(deck_review, "review_lesson", lambda *args: deck_review.LessonReview("passed"))
+    monkeypatch.setattr(deck_review, "review_lesson", passing_lesson_review)
     manager = ui_jobs.RunManager(tmp_path)
     try:
         run_id = manager.start(SPEC, source_path=Path(SOURCE.filename), source_extractor="pdfium")
@@ -98,7 +103,7 @@ def test_passing_title_repair_preserves_objective_and_saves_a_matching_outline(m
         return SlideGrade(passed=False, problems=["Narrow the title."])
 
     monkeypatch.setattr(critic, "critique_slide", grade)
-    monkeypatch.setattr(deck_review, "review_lesson", lambda *args: deck_review.LessonReview("passed"))
+    monkeypatch.setattr(deck_review, "review_lesson", passing_lesson_review)
     manager = ui_jobs.RunManager(tmp_path)
     try:
         run_id = manager.start(SPEC, source_path=Path(SOURCE.filename), source_extractor="pdfium")

@@ -47,9 +47,14 @@ def write_packet(deck, verdicts, attempts, path, *, selected_source=None, visual
     for i, (slide, verdict) in enumerate(zip(deck.slides, verdicts)):
         slide_number = i + 1
         lines.append(f"## Slide {slide_number}: {slide.title}")
-        lines.append("**Content:**")
-        for b in slide.bullets:
-            lines.append(f"- {b}")
+        if slide.reveal_prompts:
+            lines.extend(["**Questions and click-to-reveal answers**", ""])
+            for number, (prompt, answer) in enumerate(zip(slide.reveal_prompts, slide.bullets, strict=True), start=1):
+                lines.extend([f"{number}. {prompt}", f"   - **Answer:** {answer}"])
+        else:
+            lines.append("**Content:**")
+            for bullet in slide.bullets:
+                lines.append(f"- {bullet}")
         lines.append("")
         lines.append("**Speaker notes:**")
         lines.append(slide.speaker_notes)

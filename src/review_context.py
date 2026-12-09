@@ -10,6 +10,7 @@ from pptx import Presentation
 from lxml.etree import XMLSyntaxError
 
 from src.contracts import Citation, Deck, Outline, RequestSpec
+from src.pptx_reveal import validate_reveal_timing
 from src.source_pdf import SelectedPdf
 from src.visual_extract import PageReview
 
@@ -62,7 +63,8 @@ def _validate(payload, deck_bytes):
     source = SelectedPdf(**{**metadata, "warnings": tuple(metadata["warnings"])}, pages=(), pdf_bytes=b"")
     chunks = payload["chunks"]
     _require(isinstance(chunks, list) and len(chunks) == len(deck.slides) == len(outline.entries))
-    for slide, group in zip(deck.slides, chunks, strict=True):
+    for slide, entry, group in zip(deck.slides, outline.entries, chunks, strict=True):
+        _require(slide.reveal_prompts == entry.reveal_prompts)
         _require(isinstance(group, list) and bool(group))
         by_id = {}
         for chunk in group:
@@ -117,6 +119,7 @@ def _validate_presentation(deck, deck_bytes):
     actual = Presentation(BytesIO(deck_bytes))
     _require(len(actual.slides) == len(deck.slides) + 1)
     _require(actual.slides[-1].shapes.title.text == "References")
+    _require(validate_reveal_timing(actual.slides[-1], []))
     # Use python-pptx's own string encoding for newlines, soft breaks and emoji.
     expected = Presentation()
     for model, slide in zip(deck.slides, actual.slides, strict=False):
@@ -125,20 +128,24 @@ def _validate_presentation(deck, deck_bytes):
         _require(slide.shapes.title.text == reference.shapes.title.text)
         body = reference.placeholders[1].text_frame
         _require(bool(model.bullets))
-        body.text = model.bullets[0]
-        first_bullet = body.text
-        for bullet in model.bullets[1:]:
-            body.add_paragraph().text = bullet
-        actual_body = slide.placeholders[1].text_frame
-        continuations = [shape for shape in slide.shapes if shape.name == "Eir teaching continuation"]
-        if continuations:
-            _require(len(continuations) == 1 and len(model.bullets) == 2)
-            continuation = continuations[0].text_frame
-            _require(actual_body.text == first_bullet and continuation.text == body.paragraphs[-1].text)
-            actual_text = f"{actual_body.text}\n{continuation.text}"
+        if model.reveal_prompts:
+            _validate_reveals(slide, model, body)
         else:
-            actual_text = actual_body.text
-        _require(actual_text == body.text)
+            _require(validate_reveal_timing(slide, []))
+            body.text = model.bullets[0]
+            first_bullet = body.text
+            for bullet in model.bullets[1:]:
+                body.add_paragraph().text = bullet
+            actual_body = slide.placeholders[1].text_frame
+            continuations = [shape for shape in slide.shapes if shape.name == "Eir teaching continuation"]
+            if continuations:
+                _require(len(continuations) == 1 and len(model.bullets) == 2)
+                continuation = continuations[0].text_frame
+                _require(actual_body.text == first_bullet and continuation.text == body.paragraphs[-1].text)
+                actual_text = f"{actual_body.text}\n{continuation.text}"
+            else:
+                actual_text = actual_body.text
+            _require(actual_text == body.text)
         notes = reference.notes_slide.notes_text_frame
         notes.text = model.speaker_notes
         actual_notes = slide.notes_slide.notes_text_frame
@@ -146,6 +153,38 @@ def _validate_presentation(deck, deck_bytes):
         count = len(notes.paragraphs)
         _require(len(actual_notes.paragraphs) == count + 1 + len(model.sources))
         _require("\n".join(p.text for p in actual_notes.paragraphs[:count]) == notes.text)
+
+
+def _validate_reveals(slide, model, reference_frame):
+    reveal_shapes = [shape for shape in slide.shapes if shape.name.startswith("Eir reveal ")]
+    _require(len(reveal_shapes) == 2 * len(model.reveal_prompts))
+    by_name = {shape.name: shape for shape in reveal_shapes}
+    answer_ids = []
+    for number, (prompt, bullet) in enumerate(zip(model.reveal_prompts, model.bullets, strict=True), 1):
+        question = by_name[f"Eir reveal question {number}"]
+        answer = by_name[f"Eir reveal answer {number}"]
+        reference_frame.text = prompt
+        _require(question.text_frame.text == reference_frame.text)
+        reference_frame.text = bullet
+        _require(answer.text_frame.text == reference_frame.text)
+        answer_ids.append(answer.shape_id)
+    _require(validate_reveal_timing(slide, answer_ids))
+
+
+def validate_exported_reveals(deck, deck_path):
+    """Check a saved reveal deck before publishing, including runs without source manifests."""
+    actual = Presentation(deck_path)
+    has_references = any(slide.sources for slide in deck.slides)
+    _require(len(actual.slides) == len(deck.slides) + has_references)
+    reference = Presentation()
+    frame = reference.slides.add_slide(reference.slide_layouts[1]).placeholders[1].text_frame
+    for model, slide in zip(deck.slides, actual.slides, strict=False):
+        if model.reveal_prompts:
+            _validate_reveals(slide, model, frame)
+        else:
+            _require(validate_reveal_timing(slide, []))
+    if has_references:
+        _require(validate_reveal_timing(actual.slides[-1], []))
 
 
 _READ_ERRORS = (OSError, ValueError, TypeError, KeyError, AttributeError, IndexError, BadZipFile, XMLSyntaxError)

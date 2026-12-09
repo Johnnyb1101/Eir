@@ -14,18 +14,19 @@ from pptx.oxml.ns import qn
 from pptx.oxml.xmlchemy import OxmlElement
 from pptx.util import Inches, Pt
 
+from src.pptx_reveal import add_reveal_timing
+
 _FONT = "Arial"
 _NAVY = "112D40"
 _INK = "183548"
 _TEAL = "087873"
 _MINT = "68DBCF"
-_PAPER = "F6F9FA"
+_PAPER = "DCECED"
 _WHITE = "FFFFFF"
-_PALE = "E4F1F0"
-_PALE_BLUE = "EAF0F4"
-_LINE = "D0DDE1"
+_PALE = "F2F9F7"
+_PALE_BLUE = "EEF4FA"
+_LINE = "ACC5C8"
 _MUTED = "4C6470"
-_NIGHT_MUTED = "C0D2DA"
 _LEFT = 0.76
 _RIGHT = 12.57
 _IMAGE_LEFT = 8.01
@@ -182,23 +183,24 @@ def _textbox(slide, value, x, y, width, height, size, color, *, align=PP_ALIGN.L
 
 def _header(slide, title, *, opening):
     slide.background.fill.solid()
-    slide.background.fill.fore_color.rgb = RGBColor.from_string(_NAVY if opening else _PAPER)
-    _rect(slide, _LEFT, 0.59, 0.58, 0.065, _MINT if opening else _TEAL)
+    slide.background.fill.fore_color.rgb = RGBColor.from_string(_PAPER)
     shape = slide.shapes.title
+    band = _rect(slide, 0, 0, 40 / 3, 1.81, _NAVY)
+    band.name = "Eir title band"
+    shape._element.addprevious(band._element)
+    _rect(slide, _LEFT, 0.21, 0.58, 0.055, _MINT)
     width = _RIGHT - _LEFT
-    _place(shape, _LEFT, 0.88, width, 1.3)
+    _place(shape, _LEFT, 0.37, width, 1.31)
     shape.text = title
-    _setup_frame(shape.text_frame)
-    _style_frame(shape.text_frame, width, 1.3, 42 if opening else 37,
-                 _WHITE if opening else _NAVY, bold=True)
+    _setup_frame(shape.text_frame, MSO_ANCHOR.MIDDLE)
+    _style_frame(shape.text_frame, width, 1.31, 42 if opening else 37, _WHITE, bold=True)
 
 
-def _footer(slide, number=None, *, opening=False):
-    color = _NIGHT_MUTED if opening else _MUTED
-    _rect(slide, _LEFT, 6.89, _RIGHT - _LEFT, 0.012, "557280" if opening else _LINE)
-    _textbox(slide, "Draft · See matching review packet", _LEFT, 7.05, 9.55, 0.32, 12, color)
+def _footer(slide, number=None):
+    _rect(slide, _LEFT, 6.89, _RIGHT - _LEFT, 0.012, _LINE)
+    _textbox(slide, "Draft · See matching review packet", _LEFT, 7.05, 9.55, 0.32, 12, _MUTED)
     if number is not None:
-        _textbox(slide, str(number), 11.8, 7.05, _RIGHT - 11.8, 0.32, 12, color,
+        _textbox(slide, str(number), 11.8, 7.05, _RIGHT - 11.8, 0.32, 12, _MUTED,
                  align=PP_ALIGN.RIGHT)
 
 
@@ -210,9 +212,9 @@ def _set_bullets(frame, bullets):
             frame.add_paragraph().text = bullet
 
 
-def _teaching_body(slide, bullets, right, *, opening):
+def _teaching_body(slide, bullets, right):
     shape = slide.placeholders[1]
-    if len(bullets) == 1 and not opening:
+    if len(bullets) == 1:
         card = _rect(slide, _LEFT, 2.27, right - _LEFT, 3.36, _PALE)
         rule = _rect(slide, _LEFT, 2.27, 0.055, 3.36, _TEAL)
         shape._element.addprevious(card._element)
@@ -221,15 +223,15 @@ def _teaching_body(slide, bullets, right, *, opening):
         width = right - x - 0.32
         size, marker = 31, None
     else:
-        x, y, height = _LEFT, 2.19, 4.25 if opening else 4.05
+        x, y, height = _LEFT, 2.19, 4.05
         width = right - x
-        size, marker = (27, _MINT) if opening else (27, _TEAL)
+        size, marker = 27, _TEAL
     _place(shape, x, y, width, height)
     frame = shape.text_frame
     _set_bullets(frame, bullets)
     _setup_frame(frame, MSO_ANCHOR.MIDDLE)
     gap = min(26, 120 / len(frame.paragraphs))
-    _style_frame(frame, width, height, size, _WHITE if opening else _INK, gap=gap, marker=marker)
+    _style_frame(frame, width, height, size, _INK, gap=gap, marker=marker)
 
 
 def _comparison(slide, bullets, right):
@@ -268,7 +270,7 @@ def _readback(slide, bullets, right):
     size, lines = _fit(frame, width, 4.32 - 2 * padding, 25, paragraph_gap)
     if lines is None:
         frame.clear()
-        _teaching_body(slide, bullets, right, opening=False)
+        _teaching_body(slide, bullets, right)
         return
     top = row_y = 2.22
     for paragraph, line_count in zip(frame.paragraphs, lines, strict=True):
@@ -282,12 +284,57 @@ def _readback(slide, bullets, right):
     _place(shape, _LEFT + 0.34, top + padding, width, row_y - top - padding)
 
 
-def _add_image(slide, placement, *, opening):
+def _reveal_rows(slide, prompts, answers, right):
+    pairs = list(zip(prompts, answers, strict=True))
+    width = right - _LEFT - 0.65
+    available = 4.64
+    padding, gap, text_gap = 0.11, 0.12, 0.04
+    for size in range(26, 15, -1):
+        # Leave room for PowerPoint's line wrapping on different font installations.
+        question_limit = width * 72 * 0.95 * 120 / size
+        answer_limit = width * 72 * 0.95 * 120 / (size - 1)
+        heights = [
+            (_line_count(q, question_limit, _measurement_font(True)) * (size + 6) / 72,
+             _line_count(a, answer_limit, _measurement_font(False)) * (size + 5) / 72)
+            for q, a in pairs
+        ]
+        total = sum(qh + ah + 2 * padding + text_gap for qh, ah in heights)
+        total += (len(pairs) - 1) * gap
+        if total <= available:
+            break
+    else:
+        raise ValueError("Reveal questions and answers exceed the available slide space")
+
+    y = 2.00 + (available - total) / 2
+    x = _LEFT + 0.33
+    answer_ids = []
+    for index, ((prompt, answer), (qh, ah)) in enumerate(zip(pairs, heights, strict=True), start=1):
+        question = slide.placeholders[1] if index == 1 else slide.shapes.add_textbox(0, 0, 0, 0)
+        height = qh + ah + 2 * padding + text_gap
+        card = _rect(slide, _LEFT, y, right - _LEFT, height, _PALE)
+        rule = _rect(slide, _LEFT, y, 0.055, height, _TEAL)
+        question._element.addprevious(card._element)
+        question._element.addprevious(rule._element)
+        question.name = f"Eir reveal question {index}"
+        _place(question, x, y + padding, width, qh)
+        question.text = prompt
+        _setup_frame(question.text_frame)
+        for paragraph in question.text_frame.paragraphs:
+            _format_paragraph(paragraph, size, _TEAL, bold=True)
+        answer_shape = _textbox(slide, answer, x, y + padding + qh + text_gap,
+                                width, ah, size - 1, _INK)
+        answer_shape.name = f"Eir reveal answer {index}"
+        answer_ids.append(answer_shape.shape_id)
+        y += height + gap
+    add_reveal_timing(slide, answer_ids)
+
+
+def _add_image(slide, placement):
     x, y, width, height = _IMAGE_LEFT, 2.28, _RIGHT - _IMAGE_LEFT, 3.48
     with Image.open(placement.path) as image:
         scale = min(width / image.width, height / image.height)
         image_width, image_height = image.width * scale, image.height * scale
-    _rect(slide, x, y, width, height, "24485B" if opening else _PALE_BLUE)
+    _rect(slide, x, y, width, height, _PALE_BLUE)
     picture = slide.shapes.add_picture(
         str(placement.path), Inches(x + (width - image_width) / 2),
         Inches(y + (height - image_height) / 2), Inches(image_width), Inches(image_height)
@@ -296,9 +343,6 @@ def _add_image(slide, placement, *, opening):
     picture._element.nvPicPr.cNvPr.set("descr", placement.alt_text)
     credit = _textbox(slide, placement.credit, x, 5.94, width, 0.66, 11,
                       _TEAL)
-    if opening:
-        panel = _rect(slide, x - 0.04, 5.9, width + 0.08, 0.71, _PAPER)
-        credit._element.addprevious(panel._element)
     for paragraph in credit.text_frame.paragraphs:
         for run in paragraph.runs:
             run.hyperlink.address = placement.source_url
@@ -349,7 +393,13 @@ def render_deck(deck, path, *, layouts=None, image: ImagePlacement | None = None
         right = _IMAGE_LEFT - 0.36 if with_image else _RIGHT
         _header(slide, s.title, opening=opening)
         layout = layouts.get(number)
-        if layout == "comparison":
+        if s.reveal_prompts:
+            if layout not in (None, "readback"):
+                raise ValueError(f"Reveal questions are incompatible with layout {layout!r}")
+            if layout == "readback" and len(s.bullets) != 3:
+                raise ValueError("The readback layout requires three teaching bullets")
+            _reveal_rows(slide, s.reveal_prompts, s.bullets, right)
+        elif layout == "comparison":
             if len(s.bullets) != 2:
                 raise ValueError("The comparison layout requires two teaching bullets")
             _comparison(slide, s.bullets, right)
@@ -358,12 +408,12 @@ def render_deck(deck, path, *, layouts=None, image: ImagePlacement | None = None
                 raise ValueError("The readback layout requires three teaching bullets")
             _readback(slide, s.bullets, right)
         elif layout is None:
-            _teaching_body(slide, s.bullets, right, opening=opening)
+            _teaching_body(slide, s.bullets, right)
         else:
             raise ValueError(f"Unsupported teaching layout {layout!r}")
         if with_image:
-            _add_image(slide, image, opening=opening)
-        _footer(slide, number, opening=opening)
+            _add_image(slide, image)
+        _footer(slide, number)
 
         notes = slide.notes_slide.notes_text_frame
         notes.text = s.speaker_notes

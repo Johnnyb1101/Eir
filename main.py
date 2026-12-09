@@ -12,6 +12,8 @@ def show_outline(prepared):
         chunk_ids = ", ".join(chunk.id for chunk in evidence.retrieved)
         print(f"  {entry.time_minutes} min - {entry.title}")
         print(f"        {entry.objective}")
+        for question in entry.reveal_prompts:
+            print(f"        Reveal question: {question}")
         print(f"        [{evidence.state}] {chunk_ids or 'no chunks'}")
         for source in entry.outside_sources:
             print(f"        lead (unverified): {source}")

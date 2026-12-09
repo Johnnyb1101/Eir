@@ -1,11 +1,16 @@
-from pydantic import BaseModel, Field, ConfigDict, field_validator, model_validator
-from typing import Literal
+from typing import Annotated, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
+
+
+RevealPrompt = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
 class RequestSpec(BaseModel):
     topic: str
     duration_minutes: int = Field(gt=0)
     output_format: Literal["pptx", "docx", "pdf"] = "pptx"
     audience: str
+    teaching_instructions: str = ""
 
 class Citation(BaseModel):
     chunk_id: str
@@ -22,6 +27,15 @@ class Slide(BaseModel):
     time_minutes: int = Field(gt=0)
     citations: list[str] = Field(min_length=1)
     sources: list[Citation] = []
+    reveal_prompts: list[RevealPrompt] = Field(default_factory=list, max_length=3)
+
+    @model_validator(mode="after")
+    def matching_reveal_answers(self):
+        if self.reveal_prompts and (
+            len(self.reveal_prompts) != len(self.bullets) or any(not bullet.strip() for bullet in self.bullets)
+        ):
+            raise ValueError("Every reveal prompt needs one nonblank answer bullet in the same order")
+        return self
 
 class Deck(BaseModel):
     title: str
@@ -35,6 +49,7 @@ class OutlineEntry(BaseModel):
     time_minutes: int = Field(gt=0, le=3)
     chunk_ids: list[str] = []
     outside_sources: list[str] = []
+    reveal_prompts: list[RevealPrompt] = Field(default_factory=list, max_length=3)
 
     @field_validator("required_points")
     @classmethod

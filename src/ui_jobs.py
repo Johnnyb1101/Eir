@@ -200,7 +200,8 @@ class RunManager:
                 runs / run_id, log=log, selected_source=source,
                 prepared=PreparedOutline(inputs.outline, (), inputs.chunks, pinned_source=True,
                                          evidence_checked=any(event.get("action") == "outline_evidence_checked"
-                                                              for event in log)),
+                                                              for event in log),
+                                         audience=inputs.spec.audience),
             )
             run.log.append(_event("human", "full_deck_rereview_requested", source_bundle=bundle_id))
             self._current = run
@@ -568,7 +569,8 @@ class RunManager:
 
     @staticmethod
     def _review_lesson(run, draft, outline=None):
-        draft = review_draft(draft, outline if outline is not None else run.prepared.outline)
+        draft = review_draft(draft, outline if outline is not None else run.prepared.outline,
+                             audience=run.snapshot.spec.audience)
         run.log.append(_event("eir", "whole_lesson_review", **asdict(draft.lesson_review)))
         return draft
 
@@ -603,7 +605,8 @@ class RunManager:
                 evidence = {chunk["id"]: chunk for chunk in chunks}
                 ordered = sorted(evidence.values(), key=lambda chunk: chunk.get("kind") == "supplemental")
                 draft, grade = repair_draft_slide(run.draft, entry, index, ordered,
-                                                 correction=correction, attempt=attempt, notes_only=notes_only)
+                                                 correction=correction, attempt=attempt, notes_only=notes_only,
+                                                 audience=run.snapshot.spec.audience)
             run.log.append(_event("eir", "slide_repair_reviewed", slide_number=slide_number, attempt=attempt,
                                   passed=grade.passed, problems=grade.problems))
             if draft is None:

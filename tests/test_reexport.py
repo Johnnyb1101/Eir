@@ -7,10 +7,12 @@ from PIL import Image
 from pptx import Presentation
 from pptx.enum.shapes import MSO_SHAPE_TYPE
 
-from src import reexport
-from src.contracts import Citation, Deck, Outline, OutlineEntry, RequestSpec, Slide
+from src import reexport, render
+from src.contracts import Citation, Deck, Outline, OutlineEntry, RequestSpec, Slide, SlideGrade
+from src.pipeline import DeckDraft, RunArtifacts, export_draft
+from src.pptx_reveal import add_reveal_timing, validate_reveal_timing
 from src.render import render_deck
-from src.review_context import read_review_inputs, write_review_inputs
+from src.review_context import ReviewInputsError, _digest, read_review_inputs, write_review_inputs
 from src.source_pdf import SelectedPdf
 
 
@@ -116,3 +118,75 @@ def test_reexport_does_not_publish_changed_notes(design_run, tmp_path, monkeypat
         reexport.reexport_reviewed_deck(tmp_path, "reviewed", "designed")
     assert not (tmp_path / "runs" / "designed").exists()
     assert not (tmp_path / ".review-inputs" / "designed.json").exists()
+
+
+def test_question_first_reexport_survives_saving_and_works_at_every_position(design_run, tmp_path):
+    prompts = {"1": ["First role?", "Second role?"], "2": ["What is the limitation?"],
+               "3": ["First question?", "Second question?", "Third question?"]}
+    record = tmp_path / "reveals.json"
+    record.write_text(json.dumps(prompts), encoding="utf-8")
+    reexport.reexport_reviewed_deck(tmp_path, "reviewed", "animated", reveal_record=record)
+    saved = reexport.reexport_reviewed_deck(tmp_path, "animated", "saved-again")
+    deck_path = saved / "deck.pptx"
+    manifest = tmp_path / ".review-inputs" / "saved-again.json"
+    actual = read_review_inputs(manifest, deck_path)
+    assert [slide.reveal_prompts for slide in actual.deck.slides] == list(prompts.values())
+    assert all(slide.speaker_notes.startswith("Teaching cue.\nSecond paragraph.\nAsk each question")
+               for slide in actual.deck.slides)
+    presentation = Presentation(deck_path)
+    for slide, questions in zip(presentation.slides, prompts.values(), strict=False):
+        shapes = {shape.name: shape for shape in slide.shapes}
+        assert [shapes[f"Eir reveal question {i}"].text for i in range(1, len(questions) + 1)] == questions
+        assert validate_reveal_timing(slide, [shapes[f"Eir reveal answer {i}"].shape_id
+                                            for i in range(1, len(questions) + 1)])
+
+    middle = presentation.slides[1]
+    timing, = middle._element.xpath("p:timing")
+    middle._element.remove(timing)
+    presentation.save(deck_path)
+    document = json.loads(manifest.read_text(encoding="utf-8"))
+    document["payload"]["deck_sha256"] = sha256(deck_path.read_bytes()).hexdigest()
+    document["payload_sha256"] = _digest(document["payload"])
+    manifest.write_text(json.dumps(document), encoding="utf-8")
+    with pytest.raises(ReviewInputsError):
+        read_review_inputs(manifest, deck_path)
+
+
+def test_saved_static_slide_rejects_an_unapproved_animation(design_run, tmp_path):
+    original, _ = design_run
+    path = original / "deck.pptx"
+    deck = Presentation(path)
+    slide = deck.slides[1]
+    add_reveal_timing(slide, [slide.placeholders[1].shape_id])
+    deck.save(path)
+    manifest = tmp_path / ".review-inputs" / "reviewed.json"
+    data = json.loads(manifest.read_text(encoding="utf-8"))
+    data["payload"]["deck_sha256"] = sha256(path.read_bytes()).hexdigest()
+    data["payload_sha256"] = _digest(data["payload"])
+    manifest.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(ReviewInputsError):
+        read_review_inputs(manifest, path)
+
+
+def test_invalid_click_sequence_does_not_replace_an_existing_export(design_run, tmp_path, monkeypatch):
+    source, _ = design_run
+    inputs = read_review_inputs(tmp_path / ".review-inputs" / "reviewed.json", source / "deck.pptx")
+    record = tmp_path / "reveals.json"
+    record.write_text('{"2": ["What is the limitation?"]}', encoding="utf-8")
+    planned, _, _ = reexport._with_reveal_prompts(inputs, record)
+
+    def flatten(deck, path):
+        render_deck(deck, path)
+        broken = Presentation(path)
+        animated = broken.slides[1]
+        animated._element.remove(animated._element.xpath("p:timing")[0])
+        broken.save(path)
+
+    monkeypatch.setattr(render, "render_deck", flatten)
+    files = RunArtifacts(tmp_path / "deck.pptx", tmp_path / "packet.md", tmp_path / "log.json")
+    files.deck.write_bytes(b"Previous approved output")
+    draft = DeckDraft(planned.deck, [SlideGrade(passed=True)] * 3, [1] * 3, ())
+    with pytest.raises(ReviewInputsError):
+        export_draft(draft, files, [])
+    assert files.deck.read_bytes() == b"Previous approved output"
+    assert not files.packet.exists() and not files.log.exists()

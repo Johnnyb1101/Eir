@@ -124,7 +124,7 @@ def test_only_passing_repair_replaces_flagged_slide_and_exports_bundle(tmp_path,
         source_reader.assert_called_once_with(tmp_path / selected.filename, extractor="pdfium")
 
         packet = updated.artifacts.packet.read_text(encoding="utf-8")
-        visual_section, slide_section = packet.split("## Slide 0:", 1)
+        visual_section, slide_section = packet.split("## Slide 1:", 1)
         assert all(note in visual_section and note not in slide_section for note in (*visual.missing, *visual.uncertainties))
         assert "Primary CPG: Test CPG, B, 2" in slide_section and "Supplemental source: Outside reference" in slide_section
         events = json.loads(updated.artifacts.log.read_text(encoding="utf-8"))

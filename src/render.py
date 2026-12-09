@@ -1,5 +1,44 @@
+from dataclasses import dataclass
+from functools import lru_cache
+from math import ceil
+from pathlib import Path
+
+from PIL import Image, ImageFont
 from pptx import Presentation
-from pptx.util import Inches
+from pptx.dml.color import RGBColor
+from pptx.enum.shapes import MSO_SHAPE
+from pptx.enum.text import MSO_ANCHOR, MSO_AUTO_SIZE, PP_ALIGN
+from pptx.opc.constants import RELATIONSHIP_TYPE as RT
+from pptx.oxml import parse_xml
+from pptx.oxml.ns import qn
+from pptx.oxml.xmlchemy import OxmlElement
+from pptx.util import Inches, Pt
+
+_FONT = "Arial"
+_NAVY = "112D40"
+_INK = "183548"
+_TEAL = "087873"
+_MINT = "68DBCF"
+_PAPER = "F6F9FA"
+_WHITE = "FFFFFF"
+_PALE = "E4F1F0"
+_PALE_BLUE = "EAF0F4"
+_LINE = "D0DDE1"
+_MUTED = "4C6470"
+_NIGHT_MUTED = "C0D2DA"
+_LEFT = 0.76
+_RIGHT = 12.57
+_IMAGE_LEFT = 8.01
+_CONTINUATION = "Eir teaching continuation"
+
+
+@dataclass(frozen=True)
+class ImagePlacement:
+    slide_number: int
+    path: Path
+    alt_text: str
+    credit: str
+    source_url: str
 
 
 def _citation_text(c, *, enriched, include_location):
@@ -20,65 +59,319 @@ def _add_citation(paragraph, citation, *, enriched, include_location=True):
         link.hyperlink.address = citation.url
 
 
-def render_deck(deck, path):
+def _place(shape, x, y, width, height):
+    shape.left = Inches(x)
+    shape.top = Inches(y)
+    shape.width = Inches(width)
+    shape.height = Inches(height)
+
+
+def _style_links(prs):
+    part = prs.slide_masters[0].part.part_related_by(RT.THEME)
+    theme = parse_xml(part.blob)
+    for role, color in (("a:hlink", _TEAL), ("a:folHlink", _MUTED)):
+        path = "/".join(qn(tag) for tag in ("a:themeElements", "a:clrScheme", role, "a:srgbClr"))
+        theme.find(path).set("val", color)
+    part._blob = theme.xml.encode("utf-8")
+
+
+def _rect(slide, x, y, width, height, fill):
+    rect = slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, Inches(x), Inches(y),
+                                  Inches(width), Inches(height))
+    rect.fill.solid()
+    rect.fill.fore_color.rgb = RGBColor.from_string(fill)
+    rect.line.fill.background()
+    rect.shadow.inherit = False
+    return rect
+
+
+def _setup_frame(frame, anchor=MSO_ANCHOR.TOP):
+    frame.margin_top = 0
+    frame.margin_bottom = 0
+    frame.margin_left = 0
+    frame.margin_right = 0
+    frame.word_wrap = True
+    frame.auto_size = MSO_AUTO_SIZE.NONE
+    frame.vertical_anchor = anchor
+
+
+def _format_paragraph(paragraph, size, color, *, bold=False, gap=0, marker=None,
+                      align=PP_ALIGN.LEFT):
+    paragraph.alignment = align
+    paragraph.space_before = Pt(0)
+    paragraph.space_after = Pt(gap)
+    paragraph.line_spacing = Pt(size + 6)
+    props = paragraph._p.get_or_add_pPr()
+    props.set("marL", str(Pt(20 if marker else 0)))
+    props.set("indent", str(Pt(-20 if marker else 0)))
+    if marker:
+        bullet_color = OxmlElement("a:buClr")
+        rgb = OxmlElement("a:srgbClr")
+        rgb.set("val", marker)
+        bullet_color.append(rgb)
+        props.insert_element_before(bullet_color, "a:tabLst", "a:defRPr", "a:extLst")
+        bullet = OxmlElement("a:buChar")
+        bullet.set("char", "•")
+    else:
+        bullet = OxmlElement("a:buNone")
+    props.insert_element_before(bullet, "a:tabLst", "a:defRPr", "a:extLst")
+    for run in paragraph.runs:
+        run.font.name = _FONT
+        run.font.size = Pt(size)
+        run.font.bold = bold
+        run.font.color.rgb = RGBColor.from_string(color)
+
+
+@lru_cache(maxsize=2)
+def _measurement_font(bold):
+    arial = "arialbd.ttf" if bold else "arial.ttf"
+    fallback = "DejaVuSans-Bold.ttf" if bold else "DejaVuSans.ttf"
+    for filename in (arial, fallback):
+        try:
+            return ImageFont.truetype(filename, 120)
+        except OSError:
+            continue
+    return ImageFont.load_default(size=120)
+
+
+def _line_count(value, limit, font):
+    total = 0
+    for line in value.replace("\v", "\n").split("\n"):
+        total += 1
+        width = 0
+        for word in line.split():
+            width_with_space = width + font.getlength(f" {word}")
+            if width and width_with_space <= limit:
+                width = width_with_space
+                continue
+            total += bool(width)
+            word_width = font.getlength(word)
+            extra_lines = max(0, ceil(word_width / limit) - 1)
+            total += extra_lines
+            width = word_width - extra_lines * limit
+    return total
+
+
+def _fit(frame, width, height, max_size, gap, *, bold=False, bullet=False):
+    font = _measurement_font(bold)
+    width_points = width * 72 - (20 if bullet else 0)
+    for size in range(max_size, 11, -1):
+        limit = width_points * 0.97 * 120 / size
+        lines = [_line_count(p.text, limit, font) for p in frame.paragraphs]
+        if sum(lines) * (size + 6) + (len(lines) - 1) * gap <= height * 72:
+            return size, lines
+    frame.auto_size = MSO_AUTO_SIZE.TEXT_TO_FIT_SHAPE
+    return 12, None
+
+
+def _style_frame(frame, width, height, size, color, *, gap=0, bold=False, marker=None):
+    size, _ = _fit(frame, width, height, size, gap, bold=bold, bullet=bool(marker))
+    for paragraph in frame.paragraphs:
+        _format_paragraph(paragraph, size, color, bold=bold, gap=gap, marker=marker)
+
+
+def _textbox(slide, value, x, y, width, height, size, color, *, align=PP_ALIGN.LEFT):
+    shape = slide.shapes.add_textbox(Inches(x), Inches(y), Inches(width), Inches(height))
+    frame = shape.text_frame
+    frame.text = value
+    _setup_frame(frame)
+    for paragraph in frame.paragraphs:
+        _format_paragraph(paragraph, size, color, align=align)
+    return shape
+
+
+def _header(slide, title, *, opening):
+    slide.background.fill.solid()
+    slide.background.fill.fore_color.rgb = RGBColor.from_string(_NAVY if opening else _PAPER)
+    _rect(slide, _LEFT, 0.59, 0.58, 0.065, _MINT if opening else _TEAL)
+    shape = slide.shapes.title
+    width = _RIGHT - _LEFT
+    _place(shape, _LEFT, 0.88, width, 1.3)
+    shape.text = title
+    _setup_frame(shape.text_frame)
+    _style_frame(shape.text_frame, width, 1.3, 42 if opening else 37,
+                 _WHITE if opening else _NAVY, bold=True)
+
+
+def _footer(slide, number=None, *, opening=False):
+    color = _NIGHT_MUTED if opening else _MUTED
+    _rect(slide, _LEFT, 6.89, _RIGHT - _LEFT, 0.012, "557280" if opening else _LINE)
+    _textbox(slide, "Draft · See matching review packet", _LEFT, 7.05, 9.55, 0.32, 12, color)
+    if number is not None:
+        _textbox(slide, str(number), 11.8, 7.05, _RIGHT - 11.8, 0.32, 12, color,
+                 align=PP_ALIGN.RIGHT)
+
+
+def _set_bullets(frame, bullets):
+    # Match the original PowerPoint string encoding, including embedded line breaks.
+    if bullets:
+        frame.text = bullets[0]
+        for bullet in bullets[1:]:
+            frame.add_paragraph().text = bullet
+
+
+def _teaching_body(slide, bullets, right, *, opening):
+    shape = slide.placeholders[1]
+    if len(bullets) == 1 and not opening:
+        card = _rect(slide, _LEFT, 2.27, right - _LEFT, 3.36, _PALE)
+        rule = _rect(slide, _LEFT, 2.27, 0.055, 3.36, _TEAL)
+        shape._element.addprevious(card._element)
+        shape._element.addprevious(rule._element)
+        x, y, height = 1.12, 2.59, 2.72
+        width = right - x - 0.32
+        size, marker = 31, None
+    else:
+        x, y, height = _LEFT, 2.19, 4.25 if opening else 4.05
+        width = right - x
+        size, marker = (27, _MINT) if opening else (27, _TEAL)
+    _place(shape, x, y, width, height)
+    frame = shape.text_frame
+    _set_bullets(frame, bullets)
+    _setup_frame(frame, MSO_ANCHOR.MIDDLE)
+    gap = min(26, 120 / len(frame.paragraphs))
+    _style_frame(frame, width, height, size, _WHITE if opening else _INK, gap=gap, marker=marker)
+
+
+def _comparison(slide, bullets, right):
+    gap = 0.26
+    width = (right - _LEFT - gap) / 2
+    text_width = width - 0.7
+    left = _LEFT
+    second = slide.shapes.add_textbox(0, 0, 0, 0)
+    second.name = _CONTINUATION
+    for shape, text, fill in zip((slide.placeholders[1], second), bullets, (_PALE, _PALE_BLUE),
+                                 strict=True):
+        card = _rect(slide, left, 2.29, width, 3.42, fill)
+        rule = _rect(slide, left, 2.29, width, 0.045, _TEAL)
+        # Keep the decorations behind both editable content shapes.
+        shape._element.addprevious(card._element)
+        shape._element.addprevious(rule._element)
+        _place(shape, left + 0.35, 2.65, text_width, 2.7)
+        frame = shape.text_frame
+        _setup_frame(frame, MSO_ANCHOR.MIDDLE)
+        if shape.is_placeholder:
+            frame.text = text
+        else:
+            frame.paragraphs[0].text = text
+        _style_frame(frame, text_width, 2.7, 26, _INK)
+        left += width + gap
+
+
+def _readback(slide, bullets, right):
+    shape = slide.placeholders[1]
+    frame = shape.text_frame
+    _set_bullets(frame, bullets)
+    _setup_frame(frame)
+    padding, gap = 0.15, 0.13
+    width = right - _LEFT - 0.68
+    paragraph_gap = (2 * padding + gap) * 72
+    size, lines = _fit(frame, width, 4.32 - 2 * padding, 25, paragraph_gap)
+    if lines is None:
+        frame.clear()
+        _teaching_body(slide, bullets, right, opening=False)
+        return
+    top = row_y = 2.22
+    for paragraph, line_count in zip(frame.paragraphs, lines, strict=True):
+        height = line_count * (size + 6) / 72 + 2 * padding
+        card = _rect(slide, _LEFT, row_y, right - _LEFT, height, _PALE)
+        rule = _rect(slide, _LEFT, row_y, 0.055, height, _TEAL)
+        shape._element.addprevious(card._element)
+        shape._element.addprevious(rule._element)
+        _format_paragraph(paragraph, size, _INK, gap=paragraph_gap)
+        row_y += height + gap
+    _place(shape, _LEFT + 0.34, top + padding, width, row_y - top - padding)
+
+
+def _add_image(slide, placement, *, opening):
+    x, y, width, height = _IMAGE_LEFT, 2.28, _RIGHT - _IMAGE_LEFT, 3.48
+    with Image.open(placement.path) as image:
+        scale = min(width / image.width, height / image.height)
+        image_width, image_height = image.width * scale, image.height * scale
+    _rect(slide, x, y, width, height, "24485B" if opening else _PALE_BLUE)
+    picture = slide.shapes.add_picture(
+        str(placement.path), Inches(x + (width - image_width) / 2),
+        Inches(y + (height - image_height) / 2), Inches(image_width), Inches(image_height)
+    )
+    picture.name = "Eir credited image"
+    picture._element.nvPicPr.cNvPr.set("descr", placement.alt_text)
+    credit = _textbox(slide, placement.credit, x, 5.94, width, 0.66, 11,
+                      _TEAL)
+    if opening:
+        panel = _rect(slide, x - 0.04, 5.9, width + 0.08, 0.71, _PAPER)
+        credit._element.addprevious(panel._element)
+    for paragraph in credit.text_frame.paragraphs:
+        for run in paragraph.runs:
+            run.hyperlink.address = placement.source_url
+            run.font.underline = True
+
+
+def _add_references(prs, refs, *, enriched):
+    slide = prs.slides.add_slide(prs.slide_layouts[1])
+    _header(slide, "References", opening=False)
+    shape = slide.placeholders[1]
+    card = _rect(slide, _LEFT, 2.13, _RIGHT - _LEFT, 4.44, _WHITE)
+    shape._element.addprevious(card._element)
+    width, height = _RIGHT - _LEFT - 0.66, 3.9
+    _place(shape, _LEFT + 0.33, 2.4, width, height)
+    frame = shape.text_frame
+    _setup_frame(frame)
+    for index, citation in enumerate(refs):
+        paragraph = frame.paragraphs[0] if index == 0 else frame.add_paragraph()
+        _add_citation(paragraph, citation, enriched=enriched, include_location=False)
+    _style_frame(frame, width, height, 18, _INK, gap=min(12, 65 / len(refs)))
+    for paragraph in frame.paragraphs:
+        for run in paragraph.runs:
+            if run.hyperlink.address:
+                run.font.color.rgb = RGBColor.from_string(_TEAL)
+                run.font.underline = True
+    _footer(slide)
+
+
+def render_deck(deck, path, *, layouts=None, image: ImagePlacement | None = None):
+    """Render editable PowerPoint slides with optional one-based teaching layouts and image."""
     prs = Presentation()
-    prs.slide_width = Inches(13.333)
+    prs.slide_width = Inches(40 / 3)
     prs.slide_height = Inches(7.5)
+    _style_links(prs)
+    layouts = layouts or {}
+    if any(type(number) is not int or not 1 <= number <= len(deck.slides) for number in layouts):
+        raise ValueError("Layout numbers must identify one-based teaching slides")
+    if image and (type(image.slide_number) is not int or not 1 <= image.slide_number <= len(deck.slides)):
+        raise ValueError("The image must be placed on a teaching slide")
     enriched = any(c.kind == "supplemental" for slide in deck.slides for c in slide.sources)
-    for s in deck.slides:
+    refs = {}
+    for number, s in enumerate(deck.slides, start=1):
+        if not s.bullets:
+            raise ValueError(f"Teaching slide {number} must have visible content")
         slide = prs.slides.add_slide(prs.slide_layouts[1])
-
-        slide.shapes.title.text = s.title
-        slide.shapes.title.left = Inches(0.5)
-        slide.shapes.title.top = Inches(0.3)
-        slide.shapes.title.width = Inches(12.3)
-        slide.shapes.title.height = Inches(1.2)
-
-        ph = slide.placeholders[1]
-        ph.left = Inches(0.5)
-        ph.top = Inches(1.6)
-        ph.width = Inches(12.3)
-        ph.height = Inches(5.6)
-
-        body = ph.text_frame
-        body.text = s.bullets[0]
-        for b in s.bullets[1:]:
-            body.add_paragraph().text = b
-        body.fit_text()
+        opening = number == 1
+        with_image = image is not None and number == image.slide_number
+        right = _IMAGE_LEFT - 0.36 if with_image else _RIGHT
+        _header(slide, s.title, opening=opening)
+        layout = layouts.get(number)
+        if layout == "comparison":
+            if len(s.bullets) != 2:
+                raise ValueError("The comparison layout requires two teaching bullets")
+            _comparison(slide, s.bullets, right)
+        elif layout == "readback":
+            if len(s.bullets) != 3:
+                raise ValueError("The readback layout requires three teaching bullets")
+            _readback(slide, s.bullets, right)
+        elif layout is None:
+            _teaching_body(slide, s.bullets, right, opening=opening)
+        else:
+            raise ValueError(f"Unsupported teaching layout {layout!r}")
+        if with_image:
+            _add_image(slide, image, opening=opening)
+        _footer(slide, number, opening=opening)
 
         notes = slide.notes_slide.notes_text_frame
         notes.text = s.speaker_notes
         notes.add_paragraph().text = ""
-        for c in s.sources:
-            _add_citation(notes.add_paragraph(), c, enriched=enriched)
-
-    refs = []
-    seen = set()
-    for s in deck.slides:
-        for c in s.sources:
-            key = (c.kind, c.source, c.url)
-            if key not in seen:
-                seen.add(key)
-                refs.append(c)
+        for citation in s.sources:
+            _add_citation(notes.add_paragraph(), citation, enriched=enriched)
+            refs.setdefault((citation.kind, citation.source, citation.url), citation)
 
     if refs:
-        slide = prs.slides.add_slide(prs.slide_layouts[1])
-        slide.shapes.title.text = "References"
-        slide.shapes.title.left = Inches(0.5)
-        slide.shapes.title.top = Inches(0.3)
-        slide.shapes.title.width = Inches(12.3)
-        slide.shapes.title.height = Inches(1.2)
-
-        ph = slide.placeholders[1]
-        ph.left = Inches(0.5)
-        ph.top = Inches(1.6)
-        ph.width = Inches(12.3)
-        ph.height = Inches(5.6)
-
-        body = ph.text_frame
-        _add_citation(body.paragraphs[0], refs[0], enriched=enriched, include_location=False)
-        for r in refs[1:]:
-            _add_citation(body.add_paragraph(), r, enriched=enriched, include_location=False)
-        body.fit_text()
-
+        _add_references(prs, refs.values(), enriched=enriched)
     prs.save(path)

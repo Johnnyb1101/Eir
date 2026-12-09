@@ -1,18 +1,27 @@
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
+from hashlib import sha256
 import json
 import logging
 from pathlib import Path
+import re
+from shutil import copyfile
 from tempfile import TemporaryDirectory
 from threading import Lock
 from uuid import uuid4
 
-from src.contracts import Outline, RequestSpec, SlideNote
+from anthropic import APIError
+from requests import RequestException
+
+from src.agents.deck_review import LessonReview
+from src.contracts import Outline, RequestSpec, SlideGrade, SlideNote
+from src.packet import write_packet
 from src.pipeline import (
     DeckDraft, OutlineEvidence, PreparedOutline, RunArtifacts, attach_supplemental, build_deck, export_draft,
-    prepare_outline, repair_draft_slide, write_run_log,
+    prepare_outline, recheck_entry, repair_draft_slide, rereview_deck, review_draft, write_run_log,
 )
+from src.review_context import ReviewInputsError, read_review_inputs, write_review_inputs
 from src.source_pdf import SelectedPdf, SourcePdfError, read_selected_pdf
 from src.supplemental import find_supplemental_sources, validate_reference_url
 from src.visual_extract import PageReview, review_extracted_page
@@ -47,6 +56,22 @@ class RunSnapshot:
     repairing_slide: int | None = None
     repair_message: str | None = None
     repair_findings: tuple[str, ...] = ()
+    rereview_available: bool = False
+    review_verdicts: tuple[SlideGrade, ...] = ()
+    repair_available: bool = True
+    repair_pages_available: bool = True
+    lesson_review: LessonReview | None = None
+
+    @property
+    def outline_blocked(self):
+        return any(evidence.blocked for evidence in self.sources)
+
+    @property
+    def repair_targets(self):
+        targets = {flag.slide_index + 1 for flag in self.flags}
+        if self.lesson_review is not None:
+            targets.update(issue.slide_number for issue in self.lesson_review.issues if issue.slide_number is not None)
+        return sorted(targets)
 
 
 @dataclass(frozen=True)
@@ -57,6 +82,7 @@ class SavedRun:
     artifacts: RunArtifacts
     flags: tuple[SlideNote, ...] = ()
     source_mode: str | None = None
+    rereview_available: bool = False
 
 
 @dataclass
@@ -68,9 +94,11 @@ class _Run:
     source_path: Path | None = None
     selected_source: SelectedPdf | None = None
     draft: DeckDraft | None = None
+    reference_bundle_id: str | None = None
+    retained_references: tuple[dict, ...] = ()
 
 
-_ACTIVE = {"outlining", "awaiting_approval", "generating", "repairing"}
+_ACTIVE = {"outlining", "awaiting_approval", "generating", "repairing", "rereviewing"}
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -82,6 +110,10 @@ def _event(agent, action, **details):
 def _paths(directory):
     return RunArtifacts(directory / "deck.pptx", directory / "review_packet.md",
                         directory / "run.json")
+
+
+def _run_id():
+    return f"{datetime.now():%Y%m%d-%H%M%S}-{uuid4().hex[:12]}"
 
 
 class RunManager:
@@ -101,23 +133,78 @@ class RunManager:
         with self._lock:
             return self._get(run_id).snapshot
 
-    def start(self, spec, *, source_path=None, source_extractor="pypdf"):
+    def start(self, spec, *, source_path=None, source_extractor="pypdf", reference_bundle_id=None):
         with self._lock:
             if self._current and self._current.snapshot.status in _ACTIVE:
                 raise RunConflict("Finish or discard the current run before starting another.")
             if source_path is None and source_extractor != "pypdf":
                 raise RunConflict("Choose an original PDF to use a PDF text extractor.")
-            run_id = f"{datetime.now():%Y%m%d-%H%M%S}-{uuid4().hex[:12]}"
+            if reference_bundle_id is not None and (source_path is None or not self._bundle_id_valid(reference_bundle_id)):
+                raise RunConflict("Choose a selected PDF and a saved run with verified references.")
+            run_id = _run_id()
             directory = self._output / "runs" / run_id
             directory.mkdir(parents=True)
             source_path = Path(source_path) if source_path is not None else None
             source_name = source_path.name if source_path is not None else None
             run = _Run(RunSnapshot(run_id, spec.model_copy(deep=True), source_name=source_name,
                                    source_extractor=source_extractor if source_path is not None else None),
-                       directory, source_path=source_path)
+                       directory, source_path=source_path, reference_bundle_id=reference_bundle_id)
             run.log.append(_event("human", "run_requested", request=spec.model_dump(mode="json")))
             self._current = run
             self._executor.submit(self._outline, run, None)
+            return run_id
+
+    @staticmethod
+    def _bundle_id_valid(bundle_id):
+        return isinstance(bundle_id, str) and re.fullmatch(r"[A-Za-z0-9_-]+", bundle_id) is not None
+
+    def _load_bundle(self, bundle_id):
+        if not self._bundle_id_valid(bundle_id):
+            raise RunConflict("Choose a saved run with verified review inputs.")
+        runs = self._output / "runs"
+        bundle = runs / bundle_id
+        artifacts = _paths(bundle)
+        if (runs.resolve() != runs or bundle.resolve() != bundle or
+                any(path.resolve() != path or not path.is_file()
+                    for path in (artifacts.deck, artifacts.packet, artifacts.log))):
+            raise RunConflict("The chosen review bundle is unavailable.")
+        context = self._review_inputs_path(bundle_id)
+        if not context.is_file():
+            raise RunConflict("This run has no saved approved outline and verified excerpts.")
+        return artifacts, read_review_inputs(context, artifacts.deck)
+
+    def review_deck(self, bundle_id):
+        with self._lock:
+            if self._current and self._current.snapshot.status in _ACTIVE:
+                raise RunConflict("Finish or discard the current run before starting a full-deck review.")
+            artifacts, inputs = self._load_bundle(bundle_id)
+            runs = self._output / "runs"
+            log = list(self._read_events(artifacts.log))
+            if not log:
+                raise RunConflict("The chosen run's audit log could not be read.")
+
+            source = inputs.source
+            if (self._current and self._current.snapshot.artifacts == artifacts
+                    and self._current.selected_source is not None
+                    and self._current.selected_source.sha256 == source.sha256
+                    and self._current.selected_source.extractor == source.extractor):
+                source = self._current.selected_source
+            run_id = _run_id()
+            run = _Run(
+                RunSnapshot(run_id, inputs.spec, status="rereviewing", message="Reviewing the saved PowerPoint.",
+                            outline=inputs.outline, total_slides=len(inputs.deck.slides), flags=self._flags(log),
+                            artifacts=artifacts, source_name=source.filename, source_warnings=source.warnings,
+                            source_extractor=source.extractor, source_pages=source.page_count,
+                            visual_reviews=inputs.visual_reviews, rereview_available=True,
+                            repair_available=False, repair_pages_available=bool(source.pages)),
+                runs / run_id, log=log, selected_source=source,
+                prepared=PreparedOutline(inputs.outline, (), inputs.chunks, pinned_source=True,
+                                         evidence_checked=any(event.get("action") == "outline_evidence_checked"
+                                                              for event in log)),
+            )
+            run.log.append(_event("human", "full_deck_rereview_requested", source_bundle=bundle_id))
+            self._current = run
+            self._executor.submit(self._review_saved_deck, run, inputs.deck, inputs.deck_sha256)
             return run_id
 
     def revise(self, run_id, revision, feedback):
@@ -136,6 +223,8 @@ class RunManager:
     def approve(self, run_id, revision):
         with self._lock:
             run = self._awaiting(run_id, revision)
+            if run.snapshot.outline_blocked:
+                raise RunConflict("Resolve the outline evidence gaps before approving.")
             run.log.append(_event("human", "outline_approved", revision=revision))
             run.snapshot = replace(run.snapshot, status="generating",
                                    message=f"Writing slide 1 of {run.snapshot.total_slides}.")
@@ -179,7 +268,23 @@ class RunManager:
                                    supplemental_message=f"Looking for references for slide {slide_number}.")
             self._executor.submit(self._find_references, run, slide_number, url)
 
-    def repair_slide(self, run_id, revision, slide_number, feedback="", *, page_numbers=(), reference_url=""):
+    def add_outline_pages(self, run_id, revision, slide_number, page_numbers):
+        with self._lock:
+            run = self._awaiting(run_id, revision)
+            if run.selected_source is None or not run.prepared.evidence_checked:
+                raise RunConflict("Choose a selected-PDF outline with evidence checks.")
+            if type(slide_number) is not int or not 1 <= slide_number <= run.snapshot.total_slides:
+                raise RunConflict("Choose a slide from this outline.")
+            pages = {page.number: page for page in run.selected_source.pages}
+            if not 1 <= len(page_numbers) <= 3 or any(type(n) is not int or n not in pages for n in page_numbers):
+                raise RunConflict("Choose up to three PDF pages with extracted text.")
+            additions = tuple(run.selected_source.as_evidence(pages[n]) for n in page_numbers)
+            run.snapshot = replace(run.snapshot, supplementing_slide=slide_number,
+                                   supplemental_message=f"Checking the selected pages for slide {slide_number}.")
+            self._executor.submit(self._check_added_pages, run, slide_number, additions)
+
+    def repair_slide(self, run_id, revision, slide_number, feedback="", *, page_numbers=(), reference_url="",
+                     revised_title=None, notes_only=False):
         from src.llm import config
 
         with self._lock:
@@ -190,8 +295,13 @@ class RunManager:
             snapshot = run.snapshot
             if snapshot.status != "completed" or snapshot.revision != revision or run.draft is None:
                 raise RunConflict("Refresh the current run before requesting a slide repair.")
-            if type(slide_number) is not int or all(flag.slide_index != slide_number - 1 for flag in snapshot.flags):
+            if type(slide_number) is not int or slide_number not in snapshot.repair_targets:
                 raise RunConflict("Choose a slide that still needs review.")
+            if revised_title is not None and (not isinstance(revised_title, str) or not revised_title.strip()
+                                              or len(revised_title.strip()) > 160):
+                raise RunConflict("Enter a slide title of 1 to 160 characters.")
+            if notes_only and revised_title is not None:
+                raise RunConflict("Choose a title revision or a notes-only repair.")
             if len(page_numbers) > 3 or any(type(number) is not int for number in page_numbers):
                 raise RunConflict("Choose up to three PDF pages by number.")
             if page_numbers and run.selected_source is None:
@@ -207,18 +317,28 @@ class RunManager:
                     raise RunConflict(f"PDF page {number} is unavailable as extracted text.")
                 chunks.append(run.selected_source.as_evidence(pages[number]))
 
-            correction = feedback.strip()
+            human_feedback = feedback.strip()
+            findings = []
+            if snapshot.lesson_review is not None:
+                findings = [issue.message for issue in snapshot.lesson_review.issues if issue.slide_number == slide_number]
+            correction = "\n".join(filter(None, (human_feedback, *findings)))
+            if notes_only:
+                correction = "\n".join(filter(None, (correction, "Revise only the speaker notes.")))
             attempt = run.draft.attempts[slide_number - 1] + 1 + sum(
                 event.get("action") == "slide_repair_requested" and event["slide_number"] == slide_number
                 for event in run.log
             )
             run.log.append(_event("human", "slide_repair_requested", slide_number=slide_number,
-                                  note=correction, added_pages=list(page_numbers), reference_url=url,
+                                  note=human_feedback, lesson_findings=findings,
+                                  revised_title=revised_title.strip() if revised_title else None,
+                                  notes_only=notes_only,
+                                  added_pages=list(page_numbers), reference_url=url,
                                   revision=revision + 1, attempt=attempt))
             run.snapshot = replace(snapshot, status="repairing", revision=revision + 1,
                                    repairing_slide=slide_number, repair_findings=(), repair_message=None,
                                    message=f"Fixing and re-reviewing slide {slide_number}.")
-            self._executor.submit(self._repair, run, slide_number, chunks, correction, url, attempt)
+            self._executor.submit(self._repair, run, slide_number, chunks, correction, url, attempt,
+                                  revised_title, notes_only)
 
     def _get(self, run_id):
         if self._current is None or self._current.snapshot.id != run_id:
@@ -247,6 +367,15 @@ class RunManager:
                                       model=config["model"]))
                 if run.source_path is not None:
                     run.selected_source = read_selected_pdf(run.source_path, extractor=run.snapshot.source_extractor)
+                    if run.reference_bundle_id is not None:
+                        _, saved = self._load_bundle(run.reference_bundle_id)
+                        if saved.source.sha256 != run.selected_source.sha256:
+                            raise RunConflict("Choose a reference bundle with the same selected PDF.")
+                        sources = {chunk["id"]: chunk for group in saved.chunks for chunk in group
+                                   if chunk.get("kind") == "supplemental"}
+                        run.retained_references = tuple(sources.values())
+                        run.log.append(_event("eir", "saved_references_selected", source_bundle=run.reference_bundle_id,
+                                              count=len(sources)))
                     run.log.append(_event("eir", "source_selected", source_mode="selected_pdf",
                                           filename=run.selected_source.filename, sha256=run.selected_source.sha256,
                                           extractor=run.selected_source.extractor,
@@ -257,15 +386,44 @@ class RunManager:
                 else:
                     run.log.append(_event("eir", "source_selected", source_mode="indexed"))
             with capture_usage_log(run.log):
-                prepared = prepare_outline(run.snapshot.spec, feedback, selected_source=run.selected_source)
+                prepared = prepare_outline(run.snapshot.spec, feedback, selected_source=run.selected_source,
+                                           supplemental=run.retained_references)
         except Exception as error:
             self._fail(run, "preparing the outline", error)
             return
         with self._lock:
             run.prepared = prepared
+            if prepared.evidence_checked:
+                self._log_outline_evidence(run, prepared, run.snapshot.revision)
             run.snapshot = replace(run.snapshot, status="awaiting_approval", outline=prepared.outline,
                                    sources=prepared.evidence, total_slides=len(prepared.outline.entries),
                                    message="Review and approve the outline to continue.")
+
+    @staticmethod
+    def _log_outline_evidence(run, prepared, revision):
+        run.log.append(_event("eir", "outline_evidence_checked", revision=revision,
+                              outline=prepared.outline.model_dump(mode="json"),
+                              evidence=[asdict(evidence) for evidence in prepared.evidence]))
+
+    def _check_added_pages(self, run, slide_number, additions):
+        from src.llm import capture_usage_log
+
+        try:
+            with capture_usage_log(run.log):
+                prepared = recheck_entry(run.prepared, slide_number - 1, additions)
+        except (OSError, ValueError, APIError, RequestException) as error:
+            _LOGGER.warning("Outline evidence recheck failed for run %s (%s)", run.snapshot.id, type(error).__name__)
+            with self._lock:
+                run.snapshot = replace(run.snapshot, supplementing_slide=None,
+                                       supplemental_message="Could not check those pages. Try again or revise the outline.")
+            return
+        with self._lock:
+            run.prepared = prepared
+            revision = run.snapshot.revision + 1
+            self._log_outline_evidence(run, prepared, revision)
+            run.snapshot = replace(run.snapshot, sources=prepared.evidence, revision=revision,
+                                   supplementing_slide=None,
+                                   supplemental_message=f"Evidence checks updated for slide {slide_number}.")
 
     def _review(self, run, page_number):
         from src.llm import capture_usage_log
@@ -277,9 +435,11 @@ class RunManager:
             kind = type(error).__name__
             _LOGGER.error("Visual review failed for Eir run %s page %s (%s)", run.snapshot.id, page_number, kind)
             run.log.append(_event("eir", "visual_review_failed", page_number=page_number, error_type=kind))
+            message = f"Visual check for PDF page {page_number} failed ({kind})."
+            if kind == "OpenAIProviderError":
+                message += f" {error}"
             with self._lock:
-                run.snapshot = replace(run.snapshot, reviewing_page=None,
-                                       visual_message=f"Visual check for PDF page {page_number} failed ({kind}).")
+                run.snapshot = replace(run.snapshot, reviewing_page=None, visual_message=message)
             return
 
         run.log.append(_event("eir", "visual_review", **asdict(review)))
@@ -298,7 +458,9 @@ class RunManager:
         try:
             with capture_usage_log(run.log):
                 result = find_supplemental_sources(entry, reference_url=reference_url)
-            prepared = attach_supplemental(run.prepared, slide_index, result)
+                pages = ([run.selected_source.as_evidence(page) for page in run.selected_source.pages]
+                         if run.prepared.evidence_checked and result.chunks else ())
+                prepared = attach_supplemental(run.prepared, slide_index, result, primary_candidates=pages)
         except Exception as error:
             kind = type(error).__name__
             _LOGGER.error("Reference lookup failed for Eir run %s slide %s (%s)",
@@ -320,8 +482,51 @@ class RunManager:
             message = f"No source excerpts could be verified for slide {slide_number}."
         with self._lock:
             run.prepared = prepared
+            if prepared.evidence_checked:
+                self._log_outline_evidence(run, prepared, run.snapshot.revision + 1)
             run.snapshot = replace(run.snapshot, sources=prepared.evidence, revision=run.snapshot.revision + 1,
                                    supplementing_slide=None, supplemental_message=message)
+
+    def _review_inputs_path(self, bundle_id):
+        folder = self._output / ".review-inputs"
+        path = folder / f"{bundle_id}.json"
+        if folder.resolve() != folder or path.resolve() != path:
+            raise ReviewInputsError("The saved review inputs resolve outside the local review storage.")
+        return path
+
+    def _persist_review_inputs(self, run, draft, prepared, deck_path, directory, *, required=False):
+        if run.selected_source is None:
+            return False
+        try:
+            destination = self._review_inputs_path(directory.name)
+            destination.parent.mkdir(exist_ok=True)
+            with TemporaryDirectory(dir=destination.parent) as staging:
+                temporary = Path(staging) / "review-inputs.json"
+                write_review_inputs(temporary, deck_path, spec=run.snapshot.spec, outline=prepared.outline,
+                                    deck=draft.deck, source=run.selected_source, chunks=prepared.chunks,
+                                    visual_reviews=run.snapshot.visual_reviews)
+                temporary.replace(destination)
+        except (OSError, ReviewInputsError) as error:
+            if required:
+                raise
+            _LOGGER.warning("Could not preserve review inputs for Eir run %s (%s)",
+                            run.snapshot.id, type(error).__name__)
+            return False
+        return True
+
+    def _publish_review_bundle(self, run, draft, prepared, deck_path, directory, *, inputs_required=False):
+        saved = self._persist_review_inputs(run, draft, prepared, deck_path, directory,
+                                            required=inputs_required)
+        try:
+            deck_path.parent.rename(directory)
+        except OSError:
+            if saved:
+                try:
+                    self._review_inputs_path(directory.name).unlink(missing_ok=True)
+                except (OSError, ReviewInputsError):
+                    _LOGGER.warning("Could not remove review inputs for unpublished bundle %s", directory.name)
+            raise
+        return saved
 
     def _generate(self, run):
         def update_progress(completed, flag):
@@ -329,7 +534,7 @@ class RunManager:
                 total = run.snapshot.total_slides
                 message = f"Writing slide {completed + 1} of {total}."
                 if completed == total:
-                    message = "Exporting the PowerPoint and review files."
+                    message = "Checking the slides as a complete lesson." if run.prepared.evidence_checked else "Exporting the PowerPoint and review files."
                 flags = run.snapshot.flags + ((flag,) if flag else ())
                 run.snapshot = replace(run.snapshot, completed_slides=completed,
                                        flags=flags, message=message)
@@ -340,12 +545,15 @@ class RunManager:
 
             with capture_usage_log(run.log):
                 draft = build_deck(run.prepared, on_slide=update_progress)
+                if run.prepared.evidence_checked:
+                    draft = self._review_lesson(run, draft)
             stage = "exporting the review files"
             artifacts = _paths(run.directory)
             with TemporaryDirectory(dir=run.directory) as staging:
                 staged = _paths(Path(staging))
                 export_draft(draft, staged, run.log, selected_source=run.selected_source,
                              visual_reviews=run.snapshot.visual_reviews)
+                saved = self._persist_review_inputs(run, draft, run.prepared, staged.deck, run.directory)
                 staged.deck.replace(artifacts.deck)
                 staged.packet.replace(artifacts.packet)
                 staged.log.replace(artifacts.log)
@@ -355,20 +563,30 @@ class RunManager:
         with self._lock:
             self._keep_repair_context(run, draft)
             run.snapshot = replace(run.snapshot, status="completed", message="Draft files are ready.",
-                                   artifacts=artifacts, flags=draft.flags)
+                                   artifacts=artifacts, flags=draft.flags, rereview_available=saved,
+                                   lesson_review=draft.lesson_review)
+
+    @staticmethod
+    def _review_lesson(run, draft, outline=None):
+        draft = review_draft(draft, outline if outline is not None else run.prepared.outline)
+        run.log.append(_event("eir", "whole_lesson_review", **asdict(draft.lesson_review)))
+        return draft
 
     @staticmethod
     def _keep_repair_context(run, draft):
-        run.draft = draft if draft.flags else None
+        open_issues = draft.lesson_review and any(issue.slide_number is not None for issue in draft.lesson_review.issues)
+        run.draft = draft if draft.flags or open_issues else None
         if run.draft is None:
             run.prepared = None
             run.selected_source = None
 
-    def _repair(self, run, slide_number, chunks, correction, reference_url, attempt):
+    def _repair(self, run, slide_number, chunks, correction, reference_url, attempt, revised_title, notes_only):
         from src.llm import capture_usage_log
 
         index = slide_number - 1
         entry = run.prepared.outline.entries[index]
+        if revised_title is not None:
+            entry = entry.model_copy(update={"title": revised_title.strip()})
         stage = "reviewing the revision"
         try:
             with capture_usage_log(run.log):
@@ -385,14 +603,22 @@ class RunManager:
                 evidence = {chunk["id"]: chunk for chunk in chunks}
                 ordered = sorted(evidence.values(), key=lambda chunk: chunk.get("kind") == "supplemental")
                 draft, grade = repair_draft_slide(run.draft, entry, index, ordered,
-                                                 correction=correction, attempt=attempt)
+                                                 correction=correction, attempt=attempt, notes_only=notes_only)
             run.log.append(_event("eir", "slide_repair_reviewed", slide_number=slide_number, attempt=attempt,
                                   passed=grade.passed, problems=grade.problems))
             if draft is None:
                 self._repair_rejected(run, slide_number, grade.problems)
                 return
-
             stage = "saving the revised files"
+            prepared_chunks = list(run.prepared.chunks)
+            prepared_chunks[index] = ordered
+            entries = run.prepared.outline.entries.copy()
+            entries[index] = entry
+            outline = run.prepared.outline.model_copy(update={"entries": entries})
+            prepared = replace(run.prepared, outline=outline, chunks=tuple(prepared_chunks))
+            if prepared.evidence_checked:
+                with capture_usage_log(run.log):
+                    draft = self._review_lesson(run, draft, outline)
             directory = run.directory.with_name(f"{run.directory.name}-repair-{run.snapshot.revision}")
             audit = [*run.log, _event("verdict", "slide_repaired", slide_index=index, attempt=attempt,
                                       passed=True, problems=[], previous_bundle=run.snapshot.artifacts.deck.parent.name,
@@ -403,19 +629,23 @@ class RunManager:
                 bundle.mkdir()
                 export_draft(draft, _paths(bundle), audit, selected_source=run.selected_source,
                              visual_reviews=run.snapshot.visual_reviews)
-                bundle.rename(directory)
+                saved = self._publish_review_bundle(run, draft, prepared, _paths(bundle).deck, directory)
         except Exception as error:
             kind = type(error).__name__
             _LOGGER.error("Slide repair failed for Eir run %s slide %s while %s (%s)",
                           run.snapshot.id, slide_number, stage, kind)
-            self._repair_rejected(run, slide_number, (f"Eir stopped while {stage} ({kind}).",))
+            problem = str(error) if kind == "OpenAIProviderError" else f"Eir stopped while {stage} ({kind})."
+            self._repair_rejected(run, slide_number, (problem,))
             return
 
         with self._lock:
             run.log = audit
+            run.prepared = prepared
             self._keep_repair_context(run, draft)
             run.snapshot = replace(run.snapshot, status="completed", artifacts=_paths(directory),
+                                   outline=prepared.outline,
                                    flags=draft.flags, repairing_slide=None,
+                                   rereview_available=saved, review_verdicts=(), lesson_review=draft.lesson_review,
                                    message="Revised draft files are ready.",
                                    repair_message=f"Slide {slide_number} passed re-review. Revised files are ready.")
 
@@ -427,6 +657,61 @@ class RunManager:
                                    message="Current draft files are ready.",
                                    repair_message=f"Slide {slide_number} was not replaced.",
                                    repair_findings=tuple(problems))
+
+    def _review_saved_deck(self, run, deck, expected_sha):
+        from src.llm import capture_usage_log, config
+
+        def update_progress(completed):
+            with self._lock:
+                run.snapshot = replace(run.snapshot, completed_slides=completed)
+
+        stage = "opening the saved PowerPoint"
+        try:
+            with TemporaryDirectory(dir=run.directory.parent) as staging:
+                bundle = Path(staging) / "bundle"
+                bundle.mkdir()
+                staged = _paths(bundle)
+                copyfile(run.snapshot.artifacts.deck, staged.deck)
+                if sha256(staged.deck.read_bytes()).hexdigest() != expected_sha:
+                    raise ReviewInputsError("The saved PowerPoint changed. Select its matching review bundle.")
+                stage = "re-reviewing the slides"
+                run.log.append(_event("eir", "full_deck_rereview_started", provider=config["provider"],
+                                      model=config["model"], deck_sha256=expected_sha,
+                                      primary_source_sha256=run.selected_source.sha256,
+                                      extractor=run.selected_source.extractor, visual_notes_excluded=True))
+                with capture_usage_log(run.log):
+                    draft = rereview_deck(deck, run.prepared, on_slide=update_progress)
+                    if run.prepared.evidence_checked:
+                        draft = self._review_lesson(run, draft)
+                stage = "saving the new review files"
+                passed = len(draft.grades) - len(draft.flags)
+                run.log.append(_event("eir", "full_deck_rereview_completed", reviewed=len(draft.grades),
+                                      passed=passed, deck_sha256=expected_sha))
+                write_packet(draft.deck, draft.grades, draft.attempts, staged.packet,
+                             selected_source=run.selected_source, visual_reviews=run.snapshot.visual_reviews,
+                             full_deck_review=True, lesson_review=draft.lesson_review,
+                             image_credit=next((event.get("image") for event in reversed(run.log)
+                                                if event.get("action") == "powerpoint_design_reexport"
+                                                and event.get("deck_sha256") == expected_sha), None))
+                write_run_log(staged.log, run.log)
+                self._publish_review_bundle(run, draft, run.prepared, staged.deck, run.directory,
+                                            inputs_required=True)
+        except Exception as error:
+            kind = type(error).__name__
+            _LOGGER.error("Full-deck review failed for Eir run %s while %s (%s)", run.snapshot.id, stage, kind)
+            problem = str(error) if isinstance(error, ReviewInputsError) or kind == "OpenAIProviderError" else (
+                f"Eir stopped while {stage} ({kind})."
+            )
+            with self._lock:
+                run.snapshot = replace(run.snapshot, status="completed", message=f"Full-deck review failed. {problem}")
+            return
+
+        with self._lock:
+            self._keep_repair_context(run, draft)
+            run.snapshot = replace(run.snapshot, status="completed", artifacts=_paths(run.directory),
+                                   flags=draft.flags, review_verdicts=tuple(draft.grades),
+                                   repair_available=run.draft is not None, lesson_review=draft.lesson_review,
+                                   message=f"Full-deck re-review complete. {passed} of {len(draft.grades)} slides passed.")
 
     def _save_partial_log(self, run):
         try:
@@ -440,7 +725,7 @@ class RunManager:
         run.log.append(_event("eir", "run_failed", stage=stage, error_type=error_type))
         self._save_partial_log(run)
         message = f"Eir stopped while {stage} ({error_type})."
-        if isinstance(error, SourcePdfError):
+        if isinstance(error, (SourcePdfError, RunConflict, ReviewInputsError)) or error_type == "OpenAIProviderError":
             message = str(error)
         elif error_type == "AuthenticationError":
             message = "Anthropic rejected the configured key. Check the Windows user environment and restart Eir."
@@ -487,7 +772,12 @@ class RunManager:
         flags = self._flags(events)
         mode = next((event["source_mode"].replace("-", "_") for event in events
                      if isinstance(event.get("source_mode"), str)), None)
-        saved.append((modified, SavedRun(run_id or directory.name, title, date, artifacts, flags, mode)))
+        try:
+            rereview_available = run_id is None and self._review_inputs_path(directory.name).is_file()
+        except (OSError, ReviewInputsError):
+            rereview_available = False
+        saved.append((modified, SavedRun(run_id or directory.name, title, date, artifacts, flags, mode,
+                                         rereview_available)))
 
     @staticmethod
     def _read_events(log_path):

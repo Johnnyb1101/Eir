@@ -121,7 +121,7 @@ def test_ui_attaches_verified_material_only_to_requested_slide(tmp_path, monkeyp
         control(app.button, "Approve outline").click().run()
         completed = wait(lambda state: state.status == "completed")
         packet = completed.artifacts.packet.read_text(encoding="utf-8")
-        visual_section, _, slide_sections = packet.partition("## Slide 0:")
+        visual_section, _, slide_sections = packet.partition("## Slide 1:")
         assert "Visual note only" in visual_section and "Visual note only" not in slide_sections
         assert supplemental["url"] in slide_sections
         assert "Unverified suggestion" not in slide_sections

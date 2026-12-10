@@ -1,7 +1,7 @@
 import hashlib
+import json
 from email.message import Message
 from io import BytesIO
-import json
 from time import monotonic
 from urllib.parse import parse_qs, urlsplit
 

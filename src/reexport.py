@@ -129,7 +129,8 @@ def _retain_image(presentation, staging_path, credit):
     image_path = staging_path / f"retained-{credit['sha256']}"
     image_path.write_bytes(pictures[0].blob)
     return ImagePlacement(slide_number=credit["slide_number"], path=image_path, alt_text=credit["alt_text"],
-                          credit=credit["credit"], source_url=credit.get("source_url"), key=_figure_key(credit))
+                          credit=credit["credit"], source_url=credit.get("source_url"), key=_figure_key(credit),
+                          automatic=credit.get("automatic") is True)
 
 
 def validate_exported_figures(path, credits):

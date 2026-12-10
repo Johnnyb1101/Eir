@@ -1,9 +1,9 @@
 """Select verified, source-backed illustrations for finished teaching slides."""
 
+import json
 from dataclasses import dataclass
 from hashlib import sha256
 from io import BytesIO
-import json
 from typing import Annotated
 
 from anthropic import APIError as AnthropicAPIError
@@ -15,7 +15,6 @@ from src.llm import config, generate, generate_visual
 from src.render import ImagePlacement, automatic_figure_fits
 from src.visual_catalog import reference_images, source_images
 from src.visual_search import search_images
-
 
 _RECOVERABLE = (AnthropicAPIError, OSError, RequestException, ValueError)
 _PUBLIC_QUERIES = (
@@ -76,11 +75,11 @@ def _review_image(figure, context, slide):
         VisualCheck, system=_CHECK_SYSTEM,
     )
     if not check.useful or not check.alt_text.strip():
-        return None
+        return None, "did not pass image relevance and clarity review" if not check.useful else "missing alt text"
     placement = ImagePlacement(context["number"], figure.data, check.alt_text.strip(),
-                               figure.credit, figure.source_url)
+                               figure.credit, figure.source_url, automatic=True)
     if not automatic_figure_fits(slide, placement):
-        return None
+        return None, "did not fit at the minimum text and image sizes"
     credit = {
         "slide_number": context["number"], "slide_title": slide.title, "alt_text": placement.alt_text,
         "credit": figure.credit, "source_url": figure.source_url, "license_url": figure.license_url,
@@ -88,7 +87,7 @@ def _review_image(figure, context, slide):
     }
     if figure.source_sha256:
         credit["source_sha256"] = figure.source_sha256
-    return placement, credit
+    return (placement, credit), None
 
 
 def find_automatic_visuals(deck, outline, documents, *, audience, occupied=()):
@@ -128,26 +127,30 @@ def find_automatic_visuals(deck, outline, documents, *, audience, occupied=()):
         slide, context = eligible[number]
         ids = {key for key in choice.candidate_ids if 0 <= key < len(catalog)}
         candidates = (catalog[key] for key in sorted(ids))
+        rejected = []
+        label = f"Slide {number} · {slide.title}"
         try:
-            selected = _first_usable(candidates, context, slide, used)
+            selected = _first_usable(candidates, context, slide, used, rejected)
             if selected is None and choice.query in _PUBLIC_QUERIES:
-                selected = _first_usable(search_images(choice.query), context, slide, used)
+                selected = _first_usable(search_images(choice.query), context, slide, used, rejected)
         except _RECOVERABLE as error:
-            notes.append(f"Slide {number} · {slide.title}: visual search or verification was unavailable "
-                         f"({type(error).__name__}).")
-            continue
-        if selected is None:
-            notes.append(f"Slide {number} · {slide.title}: no candidate passed relevance, reuse, and layout checks.")
-            continue
-        figures.append(selected)
-        used.add(selected[1]["sha256"])
+            selected = None
+            rejected.append(f"Visual search or verification was unavailable ({type(error).__name__}).")
+        if rejected or selected is None:
+            notes.append(f"{label}: " + (" ".join(rejected) if rejected else "No verified candidate was found."))
+        if selected is not None:
+            figures.append(selected)
+            used.add(selected[1]["sha256"])
     return AutomaticVisuals(tuple(figures), tuple(notes))
 
 
-def _first_usable(candidates, context, slide, used):
+def _first_usable(candidates, context, slide, used, rejected):
     for figure in candidates:
-        if sha256(figure.data).hexdigest() not in used:
-            result = _review_image(figure, context, slide)
+        if sha256(figure.data).hexdigest() in used:
+            reason = "already used in this deck"
+        else:
+            result, reason = _review_image(figure, context, slide)
             if result is not None:
                 return result
+        rejected.append(f"{figure.title}: {reason}.")
     return None

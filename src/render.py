@@ -31,6 +31,7 @@ _MUTED = "4C6470"
 _LEFT = 0.76
 _RIGHT = 12.57
 _IMAGE_LEFT = 8.01
+_AUTOMATIC_FIGURE_MIN_TEXT_SIZE = 17
 _CONTINUATION = "Eir teaching continuation"
 
 
@@ -42,6 +43,7 @@ class ImagePlacement:
     credit: str
     source_url: str | None
     key: tuple[tuple[str, str], ...] = ()
+    automatic: bool = False
 
 
 def _citation_text(c, *, enriched, include_location):
@@ -169,10 +171,16 @@ def _fit(frame, width, height, max_size, gap, *, bold=False, bullet=False):
     return 12, None
 
 
-def _style_frame(frame, width, height, size, color, *, gap=0, bold=False, marker=None):
-    size, _ = _fit(frame, width, height, size, gap, bold=bold, bullet=bool(marker))
+def _style_frame(frame, width, height, size, color, *, gap=0, bold=False, marker=None, minimum_size=0):
+    fitted_size, _ = _fit(frame, width, height, size, gap, bold=bold, bullet=bool(marker))
+    if fitted_size < minimum_size and gap > 16:
+        compact_size, _ = _fit(frame, width, height, size, 16, bold=bold, bullet=bool(marker))
+        if compact_size >= minimum_size:
+            fitted_size, gap = compact_size, 16
+            frame.auto_size = MSO_AUTO_SIZE.NONE
     for paragraph in frame.paragraphs:
-        _format_paragraph(paragraph, size, color, bold=bold, gap=gap, marker=marker)
+        _format_paragraph(paragraph, fitted_size, color, bold=bold, gap=gap, marker=marker)
+    return fitted_size
 
 
 def _textbox(slide, value, x, y, width, height, size, color, *, align=PP_ALIGN.LEFT):
@@ -216,7 +224,7 @@ def _set_bullets(frame, bullets):
             frame.add_paragraph().text = bullet
 
 
-def _teaching_body(slide, bullets, right):
+def _teaching_body(slide, bullets, right, *, automatic_figure=False):
     shape = slide.placeholders[1]
     if len(bullets) == 1:
         card = _rect(slide, _LEFT, 2.27, right - _LEFT, 3.36, _PALE)
@@ -235,7 +243,9 @@ def _teaching_body(slide, bullets, right):
     _set_bullets(frame, bullets)
     _setup_frame(frame, MSO_ANCHOR.MIDDLE)
     gap = min(26, 120 / len(frame.paragraphs))
-    _style_frame(frame, width, height, size, _INK, gap=gap, marker=marker)
+    minimum_size = _AUTOMATIC_FIGURE_MIN_TEXT_SIZE if automatic_figure else 0
+    return _style_frame(frame, width, height, size, _INK, gap=gap, marker=marker,
+                        minimum_size=minimum_size)
 
 
 def _comparison(slide, bullets, right):
@@ -381,9 +391,8 @@ def automatic_figure_fits(slide, placement):
     """Check automatic placements with the same body and caption sizing used on export."""
     preview = Presentation()
     body = preview.slides.add_slide(preview.slide_layouts[1])
-    _teaching_body(body, slide.bullets, _IMAGE_LEFT - 0.36)
-    frame = body.placeholders[1].text_frame
-    if any(run.font.size.pt < 17 for paragraph in frame.paragraphs for run in paragraph.runs):
+    size = _teaching_body(body, slide.bullets, _IMAGE_LEFT - 0.36, automatic_figure=True)
+    if size < _AUTOMATIC_FIGURE_MIN_TEXT_SIZE:
         return False
     width = _RIGHT - _IMAGE_LEFT
     height = 4.6 - _caption_height(placement.credit, width, 11) - 0.22
@@ -459,7 +468,8 @@ def render_deck(deck, path, *, layouts=None, image: ImagePlacement | None = None
                 raise ValueError("The readback layout requires three teaching bullets")
             _readback(slide, s.bullets, right)
         elif layout is None:
-            _teaching_body(slide, s.bullets, right)
+            automatic_figure = len(figures) == 1 and figures[0].automatic and not has_keys
+            _teaching_body(slide, s.bullets, right, automatic_figure=automatic_figure)
         else:
             raise ValueError(f"Unsupported teaching layout {layout!r}")
         for index, figure in enumerate(figures):

@@ -5,7 +5,6 @@ from dataclasses import dataclass, field
 from hashlib import sha256
 from pathlib import Path
 
-
 _ASSETS = Path(__file__).resolve().parents[1] / "assets"
 _LOGGER = logging.getLogger(__name__)
 _CC_BY = "https://creativecommons.org/licenses/by/4.0/"

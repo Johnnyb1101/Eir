@@ -1,19 +1,18 @@
 """Find reusable Commons originals and verify them against their file records."""
 
 import hashlib
+import json
+import re
+import unicodedata
 from html.parser import HTMLParser
 from http.client import HTTPException, HTTPSConnection
 from io import BytesIO
-import json
-import re
 from time import monotonic
-import unicodedata
 from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit
 
 from PIL import Image
 
 from src.visual_catalog import VerifiedImage
-
 
 _COMMONS_HOST = "commons.wikimedia.org"
 _UPLOAD_HOST = "upload.wikimedia.org"

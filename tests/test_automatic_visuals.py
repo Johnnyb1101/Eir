@@ -1,11 +1,15 @@
 import json
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock
 
-from src import automatic_visuals as visuals, ui_jobs
+from pptx import Presentation
+
+from src import automatic_visuals as visuals
+from src import ui_jobs
 from src.contracts import Deck, Outline, OutlineEntry, RequestSpec, Slide
 from src.reexport import validate_exported_figures
-from src.render import render_deck
+from src.render import ImagePlacement, automatic_figure_fits, render_deck
 from src.review_context import validate_exported_presentation
 from src.visual_catalog import reference_images
 
@@ -58,11 +62,37 @@ def test_source_priority_visible_export_and_no_search_for_a_reveal(monkeypatch, 
     assert placement.path == source.data
     assert credit["automatic"] is True
     assert result.notes[0].startswith("Slide 4")
+    assert "already used in this deck" in result.notes[0]
     external.assert_not_called()
     saved = tmp_path / "deck.pptx"
     render_deck(deck, saved, images=(placement,))
     validate_exported_figures(saved, (credit,))
     validate_exported_presentation(deck, saved)
+
+
+def test_automatic_figure_uses_tighter_bullet_spacing_only_when_needed(tmp_path):
+    deck, _ = _lesson()
+    slide = deck.slides[0]
+    slide.bullets = [
+        "Identify the device.\vConfirm the correct size.",
+        "Inspect the packaging.\vCheck the label.",
+        "Set up the training station.\vExplain the exercise.",
+        "Observe the demonstration.\vRecord the results.",
+        "Discuss what to check next.",
+    ]
+    asset = reference_images()[2]
+    figure = ImagePlacement(1, asset.data, "Training illustration", asset.credit, asset.source_url,
+                            automatic=True)
+
+    assert automatic_figure_fits(slide, figure)
+    for placement, gap in [(figure, 16), (replace(figure, automatic=False), 24)]:
+        saved = tmp_path / f"figure-{placement.automatic}.pptx"
+        render_deck(deck, saved, images=(placement,))
+        validate_exported_presentation(deck, saved)
+        paragraphs = Presentation(saved).slides[0].placeholders[1].text_frame.paragraphs
+        assert paragraphs[0].space_after.pt == gap
+        assert all((run.font.size.pt >= 17) == placement.automatic
+                   for paragraph in paragraphs for run in paragraph.runs)
 
 
 def test_only_public_vocabulary_reaches_search_and_network_error_is_optional(monkeypatch):

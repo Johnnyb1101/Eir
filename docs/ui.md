@@ -4,6 +4,23 @@ The Streamlit interface lets one operator request a training outline, review its
 
 ## Start
 
+### Windows desktop
+
+On x64 Windows, run the desktop setup once from the repository root after setting up Eir's virtual environment.
+
+```powershell
+.\venv\Scripts\python.exe -m pip install -r requirements-ui.txt
+.\desktop\Install-EirDesktop.ps1
+```
+
+Open **Eir** from the Start menu. The window starts Streamlit on a private local port and shuts it down when you close Eir. Keep the window open until an export finishes. Use **File → Open exports folder** to find decks, review packets, and logs from completed runs. Eir uses this checkout's source library, history, configuration, and environment credentials.
+
+Setup uses .NET Framework and the Microsoft Edge WebView2 Runtime. It downloads a pinned copy of Microsoft's WebView2 SDK on the first build. Close Eir before rebuilding. If you move the checkout, remove the old Eir shortcut from your Start menu Programs folder, recreate the virtual environment at the new path, and rerun setup.
+
+On a PC that enforces Windows Application Control, have the policy administrator approve the build before launching `desktop/bin/Eir.exe`.
+
+### Browser
+
 From the repository root, use Eir's virtual environment to install the optional UI dependencies and start Streamlit.
 
 ```powershell

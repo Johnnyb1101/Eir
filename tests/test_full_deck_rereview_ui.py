@@ -50,7 +50,7 @@ def review_app(tmp_path, monkeypatch):
         return "review-worker"
 
     manager.review_deck.side_effect = start_review
-    monkeypatch.setattr(ui_jobs, "RunManager", lambda _: manager)
+    monkeypatch.setattr(ui_jobs, "RunManager", lambda _, **_options: manager)
     monkeypatch.setitem(llm.config, "source_folder", str(tmp_path))
     streamlit.cache_resource.clear()
     try:

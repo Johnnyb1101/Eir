@@ -209,7 +209,7 @@ def test_streamlit_requires_a_primary_source_when_adding_references(tmp_path, mo
                                               time_minutes=2, chunk_ids=[pages[0]["id"]])],
     ))
     manager = RunManager(tmp_path / "output")
-    monkeypatch.setattr("src.ui_jobs.RunManager", lambda _: manager)
+    monkeypatch.setattr("src.ui_jobs.RunManager", lambda _, **_options: manager)
     streamlit.cache_resource.clear()
     app_path = Path(__file__).resolve().parents[1] / "app.py"
     app = AppTest.from_file(str(app_path), default_timeout=10)

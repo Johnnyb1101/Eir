@@ -425,7 +425,7 @@ def export_draft(draft, artifacts, log, *, on_rendered=None, selected_source=Non
     from hashlib import sha256
     from tempfile import TemporaryDirectory
 
-    from src.packet import write_packet
+    from src.packet import automatic_visual_summary, write_packet
     from src.reexport import validate_exported_figures
     from src.render import render_deck
     from src.review_context import validate_exported_presentation
@@ -454,4 +454,5 @@ def export_draft(draft, artifacts, log, *, on_rendered=None, selected_source=Non
     write_run_log(artifacts.log, log)
     write_packet(draft.deck, draft.grades, draft.attempts, artifacts.packet,
                  selected_source=selected_source, visual_reviews=visual_reviews, lesson_review=draft.lesson_review,
-                 image_credits=credits, instructor_confirmations=instructor_confirmations)
+                 image_credits=credits, instructor_confirmations=instructor_confirmations,
+                 visual_search=automatic_visual_summary(log, credits))

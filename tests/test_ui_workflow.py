@@ -256,7 +256,7 @@ def test_streamlit_approval_flow(manager, example_pipeline, monkeypatch):
     from streamlit.testing.v1 import AppTest
 
     streamlit.cache_resource.clear()
-    monkeypatch.setattr("src.ui_jobs.RunManager", lambda _: manager)
+    monkeypatch.setattr("src.ui_jobs.RunManager", lambda _, **_options: manager)
     app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "app.py"), default_timeout=10)
     try:
         app.run()
@@ -304,7 +304,7 @@ def test_streamlit_teaching_instructions_show_questions_and_packet_answers(manag
                      citations=[chunks[0]["id"]], reveal_prompts=entry.reveal_prompts)
 
     streamlit.cache_resource.clear()
-    monkeypatch.setattr("src.ui_jobs.RunManager", lambda _: manager)
+    monkeypatch.setattr("src.ui_jobs.RunManager", lambda _, **_options: manager)
     monkeypatch.setattr(outliner, "outline_deck", outline)
     monkeypatch.setattr(writer, "write_slide", write)
     monkeypatch.setattr(critic, "critique_slide", lambda *_, **__: SlideGrade(passed=True))

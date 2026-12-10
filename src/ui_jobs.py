@@ -16,7 +16,7 @@ from requests import RequestException
 
 from src.agents.deck_review import LessonReview
 from src.contracts import Outline, RequestSpec, SlideGrade, SlideNote
-from src.packet import write_packet
+from src.packet import automatic_visual_summary, write_packet
 from src.pipeline import (
     DeckDraft, OutlineEvidence, PreparedOutline, RunArtifacts, attach_supplemental, build_deck, confirm_teaching_point,
     entry_points, export_draft, prepare_outline, recheck_entry, repair_draft_slide, rereview_deck, review_draft,
@@ -126,6 +126,7 @@ class _Run:
     source_documents: tuple[SelectedPdf, ...] = ()
     figures: tuple = ()
     auto_sources: bool = False
+    automatic_visuals: bool = False
 
 
 _ACTIVE = {"outlining", "awaiting_approval", "generating", "repairing", "rereviewing"}
@@ -157,8 +158,9 @@ def _read_run_source(value, extractor):
 
 
 class RunManager:
-    def __init__(self, output_root):
+    def __init__(self, output_root, *, automatic_visuals=False):
         self._output = Path(output_root).resolve()
+        self._automatic_visuals = automatic_visuals
         self._lock = Lock()
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="eir-run")
         self._current: _Run | None = None
@@ -270,7 +272,7 @@ class RunManager:
                                    message="Revising the outline.")
             self._executor.submit(self._outline, run, feedback)
 
-    def approve(self, run_id, revision, *, image_record=None, visual_selections=()):
+    def approve(self, run_id, revision, *, image_record=None, visual_selections=(), automatic_visuals=None):
         with self._lock:
             run = self._awaiting(run_id, revision)
             if run.snapshot.outline_blocked:
@@ -298,6 +300,7 @@ class RunManager:
                 figures.append((ImagePlacement(number, candidate.preview, credit["alt_text"], credit["credit"], None),
                                 credit))
             run.figures = tuple(figures)
+            run.automatic_visuals = self._automatic_visuals if automatic_visuals is None else automatic_visuals
             if visual_selections:
                 run.log.append(_event("human", "source_visual_reuse_confirmed", revision=revision,
                                       candidate_ids=list(dict.fromkeys(visual_selections))))
@@ -835,6 +838,20 @@ class RunManager:
 
             with capture_usage_log(run.log):
                 draft = build_deck(run.prepared, on_slide=update_progress)
+                if run.automatic_visuals:
+                    from src.automatic_visuals import find_automatic_visuals
+
+                    with self._lock:
+                        run.snapshot = replace(run.snapshot, message="Finding and verifying visuals for the finished slides.")
+                    visuals = find_automatic_visuals(
+                        draft.deck, run.prepared.outline, run.source_documents, audience=run.snapshot.spec.audience,
+                        occupied=tuple(credit["slide_number"] for _, credit in run.figures),
+                    )
+                    run.figures += visuals.figures
+                    run.log.append(_event("eir", "automatic_visuals_checked", added=len(visuals.figures),
+                                          notes=visuals.notes))
+                    with self._lock:
+                        run.snapshot = replace(run.snapshot, message="Checking the slides as a complete lesson.")
                 draft = self._review_lesson(run, draft, credits=tuple(credit for _, credit in run.figures))
             stage = "exporting the review files"
             artifacts = _paths(run.directory)
@@ -920,6 +937,13 @@ class RunManager:
                     figures = restore_standard_figures(run.snapshot.artifacts.deck, run.log, Path(staging))
                 except ValueError as error:
                     raise RunConflict(str(error)) from error
+                prior = run.draft.deck.slides[index]
+                revised = draft.deck.slides[index]
+                if (prior.title, prior.bullets, prior.reveal_prompts) != (
+                    revised.title, revised.bullets, revised.reveal_prompts
+                ):
+                    figures = tuple((placement, credit) for placement, credit in figures
+                                    if credit["slide_number"] != slide_number or not credit.get("automatic"))
                 with capture_usage_log(run.log):
                     draft = self._review_lesson(run, draft, outline, credits=tuple(credit for _, credit in figures))
                 audit = [*run.log, _event("verdict", "slide_repaired", slide_index=index, attempt=attempt,
@@ -991,7 +1015,8 @@ class RunManager:
                 write_packet(draft.deck, draft.grades, draft.attempts, staged.packet,
                              selected_source=run.selected_source, visual_reviews=run.snapshot.visual_reviews,
                              full_deck_review=True, lesson_review=draft.lesson_review,
-                             image_credits=credits, instructor_confirmations=run.prepared.confirmations)
+                             image_credits=credits, instructor_confirmations=run.prepared.confirmations,
+                             visual_search=automatic_visual_summary(run.log, credits))
                 write_run_log(staged.log, run.log)
                 self._publish_review_bundle(run, draft, run.prepared, staged.deck, run.directory,
                                             inputs_required=True)

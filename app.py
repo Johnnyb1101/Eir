@@ -22,7 +22,7 @@ st.set_page_config(page_title="Eir | Training review", page_icon="📋", layout=
 
 @st.cache_resource
 def run_manager() -> RunManager:
-    return RunManager(OUTPUT_ROOT)
+    return RunManager(OUTPUT_ROOT, automatic_visuals=True)
 
 
 def show_error(error: Exception) -> None:
@@ -234,6 +234,10 @@ def show_review(manager: RunManager, snapshot) -> None:
                 st.markdown(f"[Review slide {number}](#outline-slide-{number})")
     busy = review_in_progress(snapshot)
     with st.form(f"review-{snapshot.id}-{snapshot.revision}"):
+        automatic_visuals = st.checkbox(
+            "Add verified visuals", value=True, disabled=busy,
+            help="Use the teaching sources first, then look for verified outside figures when they help.",
+        )
         visual_selections = show_visual_candidates(snapshot, busy)
         feedback = st.text_area(
             "Revision feedback",
@@ -256,6 +260,8 @@ def show_review(manager: RunManager, snapshot) -> None:
     try:
         if approved:
             options = {}
+            if not automatic_visuals:
+                options["automatic_visuals"] = False
             if image_record.strip():
                 options["image_record"] = image_record.strip()
             if visual_selections:

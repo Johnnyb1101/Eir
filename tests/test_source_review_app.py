@@ -49,7 +49,7 @@ def test_app_submits_uploaded_primary_and_mixed_references(application, monkeypa
     manager.history.return_value = ()
     manager.start.return_value = "test-run"
     manager.snapshot.side_effect = KeyError
-    monkeypatch.setattr(ui_jobs, "RunManager", lambda _: manager)
+    monkeypatch.setattr(ui_jobs, "RunManager", lambda _, **_options: manager)
     app = application.run()
     fill_request(app)
     primary = ("course.pptx", b"primary bytes", PPTX_MIME)
@@ -78,7 +78,7 @@ def test_app_submits_uploaded_primary_and_mixed_references(application, monkeypa
 
 def test_app_can_confirm_a_gap_and_mark_the_slide_reviewed(application, monkeypatch, tmp_path):
     manager = ui_jobs.RunManager(tmp_path / "output")
-    monkeypatch.setattr(ui_jobs, "RunManager", lambda _: manager)
+    monkeypatch.setattr(ui_jobs, "RunManager", lambda _, **_options: manager)
     objective = "Describe how to assess the scene."
     point = "Check the scene before approaching a casualty."
 
@@ -150,7 +150,7 @@ def test_app_passes_only_the_visuals_approved_for_reuse(application, monkeypatch
         ]),
         visual_candidates=candidates,
     )
-    monkeypatch.setattr(ui_jobs, "RunManager", lambda _: manager)
+    monkeypatch.setattr(ui_jobs, "RunManager", lambda _, **_options: manager)
     application.session_state.selected_run_id = "review-run"
     app = application.run()
     assert not app.exception

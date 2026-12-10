@@ -66,7 +66,7 @@ def test_ui_attaches_verified_material_only_to_requested_slide(tmp_path, monkeyp
     monkeypatch.setitem(llm.config, "source_folder", str(tmp_path))
     monkeypatch.setitem(llm.config, "provider", "anthropic")
     monkeypatch.setitem(llm.config, "visual", {"provider": "anthropic", "model": "visual"})
-    monkeypatch.setattr(ui_jobs, "RunManager", lambda _: manager)
+    monkeypatch.setattr(ui_jobs, "RunManager", lambda _, **_options: manager)
     monkeypatch.setattr(ui_jobs, "read_selected_pdf", lambda *_, **__: selected)
     monkeypatch.setattr(ui_jobs, "find_supplemental_sources", research)
     monkeypatch.setattr(ui_jobs, "review_extracted_page", lambda source, number: PageReview(

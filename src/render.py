@@ -377,6 +377,20 @@ def _add_image(slide, placement, index, count):
                 run.font.underline = True
 
 
+def automatic_figure_fits(slide, placement):
+    """Check automatic placements with the same body and caption sizing used on export."""
+    preview = Presentation()
+    body = preview.slides.add_slide(preview.slide_layouts[1])
+    _teaching_body(body, slide.bullets, _IMAGE_LEFT - 0.36)
+    frame = body.placeholders[1].text_frame
+    if any(run.font.size.pt < 17 for paragraph in frame.paragraphs for run in paragraph.runs):
+        return False
+    width = _RIGHT - _IMAGE_LEFT
+    height = 4.6 - _caption_height(placement.credit, width, 11) - 0.22
+    with Image.open(BytesIO(placement.path)) as image:
+        return min(height, width * image.height / image.width) >= 1.45
+
+
 def _add_references(prs, refs, *, enriched):
     slide = prs.slides.add_slide(prs.slide_layouts[1])
     _header(slide, "References", opening=False)

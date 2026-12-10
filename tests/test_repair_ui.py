@@ -52,7 +52,7 @@ def test_current_run_submits_flagged_slide_repair_and_displays_outcome(
         state = replace(initial, status="repairing", repairing_slide=3, message="Fixing and re-reviewing slide 3.")
 
     manager.repair_slide.side_effect = start_repair
-    monkeypatch.setattr(ui_jobs, "RunManager", lambda _: manager)
+    monkeypatch.setattr(ui_jobs, "RunManager", lambda _, **_options: manager)
     monkeypatch.setitem(llm.config, "provider", provider)
     monkeypatch.setitem(llm.config, "source_folder", str(tmp_path))
     streamlit.cache_resource.clear()

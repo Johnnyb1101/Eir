@@ -1,8 +1,10 @@
 import json
 from dataclasses import replace
+from io import BytesIO
 from pathlib import Path
 from unittest.mock import Mock
 
+from PIL import Image
 from pptx import Presentation
 
 from src import automatic_visuals as visuals
@@ -11,7 +13,7 @@ from src.contracts import Deck, Outline, OutlineEntry, RequestSpec, Slide
 from src.reexport import validate_exported_figures
 from src.render import ImagePlacement, automatic_figure_fits, render_deck
 from src.review_context import validate_exported_presentation
-from src.visual_catalog import reference_images
+from src.visual_catalog import VerifiedImage, reference_images
 
 
 def _lesson():
@@ -118,6 +120,61 @@ def test_missing_visual_provider_skips_planning_and_search(monkeypatch):
     assert result.notes == ("Automatic visuals require a configured visual model.",)
     planner.assert_not_called()
     external.assert_not_called()
+
+
+def test_more_than_four_qualifying_figures_can_be_placed(monkeypatch):
+    topics = ["Upper airway anatomy", "Oral airway", "Bag-valve mask", "Supraglottic airway", "Capnography"]
+    deck = Deck(title="Airway", slides=[
+        Slide(title=topic, bullets=[f"Identify features of {topic.lower()}."],
+              speaker_notes="Instructor cue", time_minutes=2, citations=["guideline"])
+        for topic in topics
+    ])
+    outline = Outline(topic="Airway", entries=[
+        OutlineEntry(title=slide.title, objective=slide.bullets[0], time_minutes=slide.time_minutes)
+        for slide in deck.slides
+    ])
+    catalog = []
+    for index, topic in enumerate(topics):
+        with Image.new("RGB", (600, 450), (40 * index, 0, 0)) as image, BytesIO() as buffer:
+            image.save(buffer, format="PNG")
+            catalog.append(VerifiedImage(
+                data=buffer.getvalue(), title=topic, description=f"Teaching figure for {topic.lower()}.",
+                credit="Test catalog", source_url=f"https://example.com/figures/{index}",
+                license_url="", changes="",
+            ))
+
+    plan = _plan(*[(number, [number - 1], "") for number in range(1, len(topics) + 1)])
+    review = Mock(return_value=(visuals.VisualCheck(useful=True, alt_text="Teaching figure"), {}))
+    search = Mock()
+    monkeypatch.setitem(visuals.config, "visual", {"provider": "openai"})
+    monkeypatch.setattr(visuals, "reference_images", lambda: catalog)
+    monkeypatch.setattr(visuals, "generate", Mock(return_value=plan))
+    monkeypatch.setattr(visuals, "generate_visual", review)
+    monkeypatch.setattr(visuals, "search_images", search)
+
+    result = visuals.find_automatic_visuals(deck, outline, (), audience="Medics")
+
+    assert [credit["slide_number"] for _, credit in result.figures] == [1, 2, 3, 4, 5]
+    assert len({credit["sha256"] for _, credit in result.figures}) == len(topics)
+    assert not result.notes
+    assert review.call_count == len(topics)
+    search.assert_not_called()
+
+
+def test_empty_visual_plan_skips_image_search_and_review(monkeypatch):
+    deck, outline = _lesson()
+    planner, search, review = Mock(return_value=_plan()), Mock(), Mock()
+    monkeypatch.setitem(visuals.config, "visual", {"provider": "openai"})
+    monkeypatch.setattr(visuals, "generate", planner)
+    monkeypatch.setattr(visuals, "search_images", search)
+    monkeypatch.setattr(visuals, "generate_visual", review)
+
+    result = visuals.find_automatic_visuals(deck, outline, (), audience="Medics")
+
+    assert result == visuals.AutomaticVisuals()
+    planner.assert_called_once()
+    search.assert_not_called()
+    review.assert_not_called()
 
 
 def test_local_ui_defaults_to_automatic_visuals_and_honors_opt_out(monkeypatch):

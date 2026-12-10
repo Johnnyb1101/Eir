@@ -104,9 +104,10 @@ def _check_rows(rows, key, expected, label):
     return found, problems
 
 
-def _verified_grade(assessment, points, units, cited, primary_ids):
+def _verified_grade(assessment, points, units, cited, primary_ids, *, confirmed_points=()):
     objectives, problems = _check_rows(assessment.objective_checks, "point_id", points, "objective")
-    content, content_problems = _check_rows(assessment.content_checks, "unit_id", units, "content")
+    unchecked = {key: value for key, value in units.items() if value not in confirmed_points}
+    content, content_problems = _check_rows(assessment.content_checks, "unit_id", unchecked, "content")
     problems.extend(content_problems)
     for identity, row in objectives.items():
         label = f"Objective {identity} ({points[identity]})"
@@ -139,7 +140,8 @@ def _verified_grade(assessment, points, units, cited, primary_ids):
     return SlideGrade(passed=not problems, problems=problems)
 
 
-def grade_slide(slide, entry, chunks, slide_index=None, attempt=None, *, guidance=(), audience=""):
+def grade_slide(slide, entry, chunks, slide_index=None, attempt=None, *, guidance=(), audience="",
+                confirmed_points=()):
     points = dict(enumerate(_objective_points(entry), 1))
     units = _content_units(slide)
     cited = {chunk["id"]: chunk["text"] for chunk in chunks if chunk["id"] in slide.citations}
@@ -191,6 +193,12 @@ JSON schema: {json.dumps(SlideAssessment.model_json_schema())}"""
                    "for instructor review even when the slide cites its supplemental source. Comparison pages "
                    "cannot support a citation. Set source_requirement for each substantive unit. "
                    + SOURCE_RULES + "\nAdditional comparison pages: " + json.dumps(comparison, ensure_ascii=False))
+    if confirmed_points:
+        confirmed_units = [key for key, text in units.items() if text in confirmed_points]
+        prompt += ("\nThe instructor has independently confirmed the exact text of these units: "
+                   + json.dumps(confirmed_units) + ". Omit those units from content_checks. You may quote "
+                   "them for objective coverage. Check all other units and preserve the qualifications "
+                   "and scope of these units when assessing the remaining claims.")
 
     try:
         assessment = generate(prompt, SlideAssessment, system=SYSTEM, agent="critic",
@@ -200,14 +208,17 @@ JSON schema: {json.dumps(SlideAssessment.model_json_schema())}"""
     if not isinstance(assessment, SlideAssessment):
         return SlideGrade(passed=False, problems=["The reviewer did not return a valid complete assessment."])
     primary_ids = {chunk["id"] for chunk in chunks if chunk.get("kind") != "supplemental"}
-    return _verified_grade(assessment, points, units, cited, primary_ids)
+    return _verified_grade(assessment, points, units, cited, primary_ids, confirmed_points=confirmed_points)
 
 
-def critique_slide(slide, entry, chunks, slide_index=None, attempt=None, *, guidance=(), audience=""):
+def critique_slide(slide, entry, chunks, slide_index=None, attempt=None, *, guidance=(), audience="",
+                   confirmed_points=()):
     problems = code_checks(slide, chunks)
+    if not slide.citations and not confirmed_points:
+        problems.append("Provide a citation to the course evidence.")
     if slide.reveal_prompts != entry.reveal_prompts:
         problems.append("Show the approved reveal questions in the same order.")
     if problems:
         return SlideGrade(passed=False, problems=problems)
     return grade_slide(slide, entry, chunks, slide_index=slide_index, attempt=attempt,
-                       guidance=guidance, audience=audience)
+                       guidance=guidance, audience=audience, confirmed_points=confirmed_points)

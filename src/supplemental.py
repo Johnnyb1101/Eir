@@ -7,7 +7,9 @@ import io
 import json
 import re
 from dataclasses import dataclass
-from urllib.parse import quote, urlsplit, urlunsplit
+from html.parser import HTMLParser
+from http.client import HTTPException, HTTPSConnection
+from urllib.parse import quote, urlencode, urlsplit, urlunsplit
 
 import anthropic
 from pypdf import PdfReader
@@ -22,9 +24,16 @@ ALLOWED_DOMAINS = (
     "resus.org.uk", "www.resus.org.uk", "pmc.ncbi.nlm.nih.gov",
     "www.ncbi.nlm.nih.gov", "jts.health.mil", "facs.org", "www.facs.org",
     "link.springer.com", "www.openanesthesia.org", "openanesthesia.org",
+    "pubmed.ncbi.nlm.nih.gov", "api.crossref.org",
 )
 MAX_RESPONSES = 2
 MAX_PDF_BYTES = 20 * 1024 * 1024
+MAX_REGISTRY_BYTES = 512 * 1024
+QUERY_STOP_WORDS = set(
+    "the and from with without which into identify explain describe compare demonstrate "
+    "recognize learner learners should able understand learning objective objectives "
+    "clinical training overview review role management approach discuss list principles".split()
+)
 
 
 @dataclass(frozen=True)
@@ -103,6 +112,10 @@ def _verify(blocks):
             if isinstance(data, dict) and isinstance(data.get("excerpts"), list):
                 candidates.extend(data["excerpts"])
 
+    return _verified_excerpts(documents, candidates, leads, errors)
+
+
+def _verified_excerpts(documents, candidates, leads, errors):
     chunks, seen = [], set()
     for candidate in candidates[:20]:
         if not isinstance(candidate, dict):
@@ -132,14 +145,138 @@ def _verify(blocks):
         url for url in leads if url not in verified_urls)), tuple(dict.fromkeys(errors)))
 
 
+def _registry_records(host, path, params, container, field):
+    # Fixed HTTPS origin and path. No redirects, cookies, keys, or URL supplied by a model.
+    connection = HTTPSConnection(host, timeout=12)
+    try:
+        connection.request("GET", path + "?" + urlencode(params))
+        response = connection.getresponse()
+        if response.status != 200:
+            raise ValueError("Literature registry unavailable")
+        raw = response.read(MAX_REGISTRY_BYTES + 1)
+        if len(raw) > MAX_REGISTRY_BYTES:
+            raise ValueError("Literature registry response too large")
+        data = json.loads(raw)
+        listing = data.get(container) if isinstance(data, dict) else None
+        records = listing.get(field) if isinstance(listing, dict) else None
+        if not isinstance(records, list):
+            raise ValueError("Unexpected registry response")
+        return records[:5]
+    finally:
+        connection.close()
+
+
+def _pubmed_abstracts(terms, pmid):
+    search = "EXT_ID:" + pmid if pmid else " AND ".join(f'TITLE_ABS:"{t}"' for t in terms[:3])
+    records = _registry_records("www.ebi.ac.uk", "/europepmc/webservices/rest/search",
+                                {"query": "SRC:MED AND (" + search + ")", "pageSize": 5,
+                                 "format": "json", "resultType": "core"}, "resultList", "result")
+    for record in records:
+        if not isinstance(record, dict) or record.get("source") != "MED":
+            continue
+        identifier = record.get("id")
+        if not isinstance(identifier, str) or not re.fullmatch(r"[1-9][0-9]{0,8}", identifier):
+            continue
+        if pmid and identifier != pmid:
+            continue
+        yield f"https://pubmed.ncbi.nlm.nih.gov/{identifier}/", record.get("title"), record.get("abstractText")
+
+
+def _crossref_abstracts(terms):
+    records = _registry_records("api.crossref.org", "/works",
+                                {"query.bibliographic": " ".join(terms), "rows": 5,
+                                 "filter": "has-abstract:true", "select": "DOI,title,abstract"},
+                                "message", "items")
+    for record in records:
+        if not isinstance(record, dict):
+            continue
+        doi, titles = record.get("DOI"), record.get("title")
+        if not isinstance(doi, str) or not re.fullmatch(r"10\.[0-9]{4,9}/[A-Za-z0-9._():;/-]{1,200}", doi):
+            continue
+        if isinstance(titles, list) and titles:
+            yield "https://api.crossref.org/works/" + quote(doi, safe="/"), titles[0], record.get("abstract")
+
+
+class _AbstractText(HTMLParser):
+    """Preserve words split by inline JATS markup and separate block elements."""
+
+    def __init__(self):
+        super().__init__()
+        self.parts = []
+
+    def handle_data(self, data):
+        self.parts.append(data)
+
+    def handle_starttag(self, tag, attrs):
+        if tag.split(":")[-1] in {"p", "br", "title", "sec", "h4"}:
+            self.parts.append("\n")
+
+    def handle_endtag(self, tag):
+        self.handle_starttag(tag, ())
+
+
+def _abstract_excerpts(records, terms, registry):
+    documents, leads, excerpts = {}, [], []
+    for url, title, abstract in records:
+        leads.append(url)
+        if not isinstance(title, str) or not title.strip() or not isinstance(abstract, str):
+            continue
+        parser = _AbstractText()
+        parser.feed(abstract)
+        parser.close()
+        visible = "".join(parser.parts).strip()
+        sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", visible) if 30 <= len(s.strip()) <= 2000]
+        ranked = [(len(set(terms).intersection(re.findall(r"[a-z0-9]+", s.casefold()))), s)
+                  for s in sentences]
+        if not ranked:
+            continue
+        score, excerpt = max(ranked, key=lambda item: item[0])
+        if score < min(2, len(terms)):
+            continue
+        documents[url] = [(title, [("", visible)])]
+        excerpts.append({"url": url, "excerpt": excerpt})
+    result = _verified_excerpts(documents, excerpts, leads, [])
+    return SupplementalResult(tuple({**chunk, "section": registry + " abstract, " + chunk["section"],
+                                     "text_sha256": hashlib.sha256(chunk["text"].encode()).hexdigest()}
+                                    for chunk in result.chunks), result.leads, result.errors)
+
+
+def _lookup_abstracts(entry, reference_url):
+    """Verify excerpts in publication records returned by fixed public registries."""
+    terms = tuple(dict.fromkeys(t for t in re.findall(r"[a-z0-9]{3,}", (
+        entry.title[:500] + " " + entry.objective[:2000]).casefold()) if t not in QUERY_STOP_WORDS))[:8]
+    if not terms:
+        return SupplementalResult(())
+    ref = validate_reference_url(reference_url)
+    pmid = re.fullmatch(r"https://pubmed\.ncbi\.nlm\.nih\.gov/([1-9][0-9]{0,8})/?", ref or "")
+    if ref and not pmid:
+        return SupplementalResult((), (ref,), ("This lookup supports PubMed article references.",))
+    sources = [("PubMed", _pubmed_abstracts(terms, pmid[1] if pmid else None))]
+    if not ref:
+        sources.append(("Crossref", _crossref_abstracts(terms)))
+    leads, errors = [], []
+    for registry, records in sources:
+        try:
+            result = _abstract_excerpts(records, terms, registry)
+        except (OSError, HTTPException, ValueError):
+            errors.append(registry + " registry request failed.")
+            continue
+        leads.extend(result.leads)
+        if result.chunks:
+            return SupplementalResult(result.chunks, tuple(leads), tuple(errors))
+    return SupplementalResult((), tuple(leads), tuple(errors))
+
+
 def find_supplemental_sources(entry: OutlineEntry, *, reference_url=None) -> SupplementalResult:
     """Send the slide title/objective and any public reference URL.
 
     Empty chunks/errors means no verified hits. Errors distinguishes failures;
     leads are fetched/search URLs lacking a verifiable excerpt and are not evidence.
     """
+    if llm.config.get("provider") == "openai":
+        return _lookup_abstracts(entry, reference_url)
     if llm.config.get("provider") != "anthropic":
-        return SupplementalResult((), errors=("Supplemental lookup requires Anthropic.",))
+        return SupplementalResult((), errors=("Supplemental lookup requires Anthropic or OpenAI.",))
     system = (
         "Find reputable clinical literature narrowly addressing the supplied teaching gap. "
         "Fetch any supplied reference_url first, then search for remaining gaps. Otherwise, search "

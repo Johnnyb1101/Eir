@@ -20,6 +20,11 @@ class Citation(BaseModel):
     kind: Literal["primary", "supplemental"] = "primary"
     url: str | None = None
 
+    @property
+    def has_slide_locator(self):
+        locator = f"Slide {self.pages}"
+        return self.pages.isdecimal() and (self.section == locator or self.section.startswith(f"{locator} — "))
+
 class Slide(BaseModel):
     title: str
     bullets: list[str]
@@ -37,9 +42,13 @@ class Slide(BaseModel):
             raise ValueError("Every reveal prompt needs one nonblank answer bullet in the same order")
         return self
 
+class InstructorConfirmedSlide(Slide):
+    citations: list[str]
+
+
 class Deck(BaseModel):
     title: str
-    slides: list[Slide] = Field(min_length=1)
+    slides: list[Slide | InstructorConfirmedSlide] = Field(min_length=1)
 
 class OutlineEntry(BaseModel):
     model_config = {"extra": "forbid"}

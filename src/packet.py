@@ -1,4 +1,9 @@
 def visual_credit_line(image):
+    if image.get("reuse_confirmed"):
+        return f"- Slide {image['slide_number']}. {image['credit']}. {image['changes']}\n"
+    if not image.get("license_url"):
+        return (f"- Slide {image['slide_number']}. {image['credit']} "
+                f"[Teaching source](<{image['source_url']}>). {image['changes']}\n")
     return (f"- Slide {image['slide_number']}. {image['credit']} "
             f"[Original publication](<{image['source_url']}>). "
             f"[License](<{image['license_url']}>). {image['changes']}\n")
@@ -8,8 +13,20 @@ def visual_credit_section(image):
     return "\n## Image credit\n\n" + visual_credit_line(image)
 
 
+def automatic_visual_summary(events, credits):
+    search = next((event for event in reversed(events) if event.get("action") == "automatic_visuals_checked"), None)
+    if search is None:
+        return None
+    retained = sum(credit.get("automatic") is True for credit in credits)
+    notes = tuple(search["notes"])
+    if retained < search["added"]:
+        notes += ("A slide revision removed an automatically selected figure from this deck.",)
+    return {"added": retained, "notes": notes}
+
+
 def write_packet(deck, verdicts, attempts, path, *, selected_source=None, visual_reviews=(),
-                 full_deck_review=False, lesson_review=None, image_credits=()):
+                 full_deck_review=False, lesson_review=None, image_credits=(), instructor_confirmations=(),
+                 visual_search=None):
     if len(deck.slides) != len(verdicts):
         raise ValueError(f"{len(deck.slides)} slides but {len(verdicts)} verdicts")
     if len(deck.slides) != len(attempts):
@@ -19,7 +36,8 @@ def write_packet(deck, verdicts, attempts, path, *, selected_source=None, visual
     lines.append(f"# Review Packet: {deck.title}")
     lines.append("")
     if selected_source is not None:
-        lines.extend(["## Selected source PDF", selected_source.filename,
+        label = "Selected source PowerPoint" if selected_source.extractor == "pptx" else "Selected source PDF"
+        lines.extend([f"## {label}", selected_source.filename,
                       f"Text extractor `{selected_source.extractor}`",
                       f"SHA-256 fingerprint `{selected_source.sha256}`", ""])
         for warning in selected_source.warnings:
@@ -62,18 +80,22 @@ def write_packet(deck, verdicts, attempts, path, *, selected_source=None, visual
         lines.append("**Speaker notes:**")
         lines.append(slide.speaker_notes)
         lines.append("")
+        if instructor_confirmations and instructor_confirmations[i]:
+            lines.extend(["**Instructor confirmed:**", *[f"- {point}" for point in instructor_confirmations[i]], ""])
         lines.append("**Citations:**")
         for c in slide.sources:
+            location = f"{c.source}, {c.section}"
+            if c.pages and not c.has_slide_locator:
+                location += f", {c.pages}"
             if not enriched:
-                citation = f"- {c.source}, {c.section}, {c.pages}"
+                citation = f"- {location}"
                 if c.url:
                     citation += f" ([source link]({c.url}))"
                 lines.append(citation)
                 continue
-            label = "Supplemental source" if c.kind == "supplemental" else "Primary CPG"
-            location = f"{c.source}, {c.section}"
-            if c.pages:
-                location += f", {c.pages}"
+            label = "Supplemental source" if c.kind == "supplemental" else (
+                "Primary source" if c.has_slide_locator else "Primary CPG"
+            )
             if c.url:
                 location += f" ([source link]({c.url}))"
             lines.append(f"- {label}: {location}")
@@ -87,5 +109,13 @@ def write_packet(deck, verdicts, attempts, path, *, selected_source=None, visual
     text = "\n".join(lines)
     if image_credits:
         text += "\n\n## Image credit\n\n" + "".join(map(visual_credit_line, image_credits))
+    if visual_search is not None:
+        notes = visual_search["notes"]
+        text += "\n\n## Automatic visual search\n\n"
+        if not notes and visual_search["added"] == 0:
+            text += "No slides were selected for automatic visuals.\n"
+        text += "".join(f"- {note}\n" for note in notes)
+        if not notes and visual_search["added"]:
+            text += "See image credits for the automatically included figures.\n"
     with open(path, "w", encoding="utf-8") as f:
         f.write(text)

@@ -26,6 +26,20 @@ def content(**overrides):
     return fields
 
 
+def test_gap_review_picks_relevant_sparse_or_illustrated_pages_with_a_hard_cap():
+    page = SourcePage("test-s4", 4, "Assessments", "Figure 1. Feedback", "Figure 1. Feedback")
+    source = SelectedPdf("example.pdf", "Example", "hash", (page,), (
+        "PDF page 1 has no extractable text. Review the original page.",
+        "PDF page 3 has no extractable text. Review the original page.",
+        "PDF page 5 has images and little extractable text. Review the original page.",
+    ), "pdfium", 5, b"")
+    entry = OutlineEntry(title="Feedback", objective="Discuss feedback", time_minutes=1)
+    assert visual_extract.gap_review_pages(source, entry, limit=100) == (4, 3)
+    assert visual_extract.gap_review_pages(source, entry, limit=0) == ()
+    unrelated = OutlineEntry(title="Sleep", objective="Describe a sleep cycle", time_minutes=1)
+    assert visual_extract.gap_review_pages(source, unrelated) == ()
+
+
 @pytest.fixture
 def pdf(tmp_path):
     path = tmp_path / "source.pdf"

@@ -196,7 +196,7 @@ def test_selected_run_keeps_original_bytes_across_revisions(tmp_path, monkeypatc
         manager._executor.shutdown(wait=True)
 
 
-def test_streamlit_requires_an_explicit_selected_pdf(tmp_path, monkeypatch):
+def test_streamlit_requires_a_primary_source_when_adding_references(tmp_path, monkeypatch):
     streamlit = pytest.importorskip("streamlit")
     from streamlit.testing.v1 import AppTest
 
@@ -209,31 +209,31 @@ def test_streamlit_requires_an_explicit_selected_pdf(tmp_path, monkeypatch):
                                               time_minutes=2, chunk_ids=[pages[0]["id"]])],
     ))
     manager = RunManager(tmp_path / "output")
-    monkeypatch.setattr("src.ui_jobs.RunManager", lambda _: manager)
+    monkeypatch.setattr("src.ui_jobs.RunManager", lambda _, **_options: manager)
     streamlit.cache_resource.clear()
     app_path = Path(__file__).resolve().parents[1] / "app.py"
     app = AppTest.from_file(str(app_path), default_timeout=10)
     try:
         app.run()
         assert not app.exception
-        extractor = next(widget for widget in app.selectbox if widget.label == "Selected PDF text extractor")
-        assert extractor.value == "pypdf"
+        assert not any("extractor" in widget.label.lower() for widget in app.selectbox)
         app.text_input[0].set_value("Assessment")
         app.text_input[1].set_value("Medics")
         app.number_input[0].set_value(2)
-        app.radio[0].set_value("One selected PDF")
+        references = next(widget for widget in app.multiselect if widget.label == "Supporting references from library")
+        references.set_value([pdf])
         next(button for button in app.button if button.label == "Create outline").click().run()
         assert manager.active_id() is None
-        assert any("Choose an available PDF" in warning.value for warning in app.warning)
+        assert any("Choose a primary source" in warning.value for warning in app.warning)
 
-        next(widget for widget in app.selectbox if widget.label == "Original PDF").set_value(pdf)
-        next(widget for widget in app.selectbox if widget.label == "Selected PDF text extractor").set_value("PDFium")
+        next(widget for widget in app.multiselect if widget.label == "Supporting references from library").set_value([])
+        next(widget for widget in app.selectbox if widget.label == "Primary source from library").set_value(pdf)
         next(button for button in app.button if button.label == "Create outline").click().run()
         run_id = manager.active_id()
         assert run_id is not None
         snapshot = wait_for(manager, run_id, "awaiting_approval")
         assert snapshot.source_name == pdf.name
-        assert snapshot.source_extractor == "pdfium"
+        assert snapshot.source_extractor == "pypdf"
         assert snapshot.sources[0].retrieved[0].pages == "1"
         app.run()
         assert next(button for button in app.button if button.label == "Check this page").disabled

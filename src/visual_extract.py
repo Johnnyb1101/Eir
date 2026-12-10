@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import math
+import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -60,6 +61,26 @@ class PageReview:
     missing: tuple[str, ...]
     uncertainties: tuple[str, ...]
     status: str = "unreviewed"
+
+
+def gap_review_pages(source, entry, *, limit=2):
+    """Rank locally flagged pages on or adjacent to the slide's source evidence."""
+    if limit <= 0:
+        return ()
+    evidence = source.evidence_for(entry)
+    anchors = [int(chunk["pages"]) for chunk in evidence]
+    warned = {int(match[1]) for warning in source.warnings
+              if (match := re.match(r"PDF page (\d+) has (?:images|no extractable text)", warning))}
+    # Text-rich pages can still omit a table layout, graph scales, or diagram labels.
+    for chunk in evidence:
+        if re.search(r"(?im)^\s*(?:figure|fig\.|table|chart|diagram|algorithm|flowchart)\b", chunk["text"]):
+            warned.add(int(chunk["pages"]))
+    candidates = []
+    for rank, anchor in enumerate(anchors):
+        for distance, number in ((0, anchor), (1, anchor + 1), (1, anchor - 1)):
+            if number in warned and 1 <= number <= source.page_count:
+                candidates.append((distance, rank, number))
+    return tuple(dict.fromkeys(number for _, _, number in sorted(candidates)))[:min(limit, 2)]
 
 
 def render_page(source, page_number):

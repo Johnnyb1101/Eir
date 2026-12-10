@@ -50,7 +50,7 @@ def review_app(tmp_path, monkeypatch):
         return "review-worker"
 
     manager.review_deck.side_effect = start_review
-    monkeypatch.setattr(ui_jobs, "RunManager", lambda _: manager)
+    monkeypatch.setattr(ui_jobs, "RunManager", lambda _, **_options: manager)
     monkeypatch.setitem(llm.config, "source_folder", str(tmp_path))
     streamlit.cache_resource.clear()
     try:
@@ -95,7 +95,7 @@ def test_deck_rereview_starts_from_current_run_or_history(review_app, from_curre
     assert not app.exception
     assert "1 of 2 slides passed · 1 flagged" in [item.value for item in app.text]
     assert "Missing citation." in [item.value for item in app.text]
-    assert not app.multiselect
+    assert not any(widget.form_id.startswith("slide-repair-") for widget in app.multiselect)
     assert any(button.label == "Fix and re-review" for button in app.button)
     assert len(rereview_buttons(app)) == 1
     assert len(app.get("download_button")) == 6

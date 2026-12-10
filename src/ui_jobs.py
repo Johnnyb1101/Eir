@@ -16,20 +16,36 @@ from requests import RequestException
 
 from src.agents.deck_review import LessonReview
 from src.contracts import Outline, RequestSpec, SlideGrade, SlideNote
-from src.packet import write_packet
+from src.packet import automatic_visual_summary, write_packet
 from src.pipeline import (
-    DeckDraft, OutlineEvidence, PreparedOutline, RunArtifacts, attach_supplemental, build_deck, export_draft,
-    prepare_outline, recheck_entry, repair_draft_slide, rereview_deck, review_draft, write_run_log,
+    DeckDraft, OutlineEvidence, PreparedOutline, RunArtifacts, attach_supplemental, build_deck, confirm_teaching_point,
+    entry_points, export_draft, prepare_outline, recheck_entry, repair_draft_slide, rereview_deck, review_draft,
+    write_run_log,
 )
 from src.reexport import figure_credits, load_image_records, restore_standard_figures, validate_exported_figures
+from src.render import ImagePlacement
 from src.review_context import ReviewInputsError, read_review_inputs, write_review_inputs
-from src.source_pdf import SelectedPdf, SourcePdfError, read_selected_pdf, reference_evidence
+from src.source_pdf import SelectedPdf, SourcePdfError, UploadedSource, read_selected_pdf, read_source, reference_evidence
 from src.supplemental import find_supplemental_sources, validate_reference_url
-from src.visual_extract import PageReview, review_extracted_page
+from src.visual_extract import PageReview, gap_review_pages, render_page, review_extracted_page
 
 
 class RunConflict(RuntimeError):
     pass
+
+
+@dataclass(frozen=True)
+class VisualCandidate:
+    id: str
+    slide_number: int
+    source_name: str
+    source_location: str
+    description: str
+    preview: bytes = field(repr=False)
+    source_sha256: str = ""
+    findings: tuple[str, ...] = ()
+    uncertainties: tuple[str, ...] = ()
+    reuse_status: str = "Instructor reuse confirmation required"
 
 
 @dataclass(frozen=True)
@@ -63,10 +79,18 @@ class RunSnapshot:
     repair_available: bool = True
     repair_pages_available: bool = True
     lesson_review: LessonReview | None = None
+    reviewed_slides: tuple[int, ...] = ()
+    source_options: tuple[tuple[str, int], ...] = ()
+    visual_candidates: tuple[VisualCandidate, ...] = ()
 
     @property
     def outline_blocked(self):
         return any(evidence.blocked for evidence in self.sources)
+
+    @property
+    def evidence_gap_count(self):
+        return sum(max(int(source.primary_gap), sum(point.blocked for point in source.teaching_points))
+                   for source in self.sources)
 
     @property
     def repair_targets(self):
@@ -93,13 +117,16 @@ class _Run:
     directory: Path
     log: list[dict] = field(default_factory=list)
     prepared: PreparedOutline | None = None
-    source_path: Path | None = None
+    source_path: Path | UploadedSource | None = None
     selected_source: SelectedPdf | None = None
     draft: DeckDraft | None = None
     reference_bundle_id: str | None = None
-    reference_paths: tuple[Path, ...] = ()
+    reference_paths: tuple[Path | UploadedSource, ...] = ()
     retained_references: tuple[dict, ...] = ()
+    source_documents: tuple[SelectedPdf, ...] = ()
     figures: tuple = ()
+    auto_sources: bool = False
+    automatic_visuals: bool = False
 
 
 _ACTIVE = {"outlining", "awaiting_approval", "generating", "repairing", "rereviewing"}
@@ -120,9 +147,20 @@ def _run_id():
     return f"{datetime.now():%Y%m%d-%H%M%S}-{uuid4().hex[:12]}"
 
 
+def _source_input(value):
+    return value if isinstance(value, UploadedSource) else Path(value).resolve()
+
+
+def _read_run_source(value, extractor):
+    if isinstance(value, Path) and value.suffix.casefold() == ".pdf":
+        return read_selected_pdf(value, extractor=extractor)
+    return read_source(value, extractor=extractor)
+
+
 class RunManager:
-    def __init__(self, output_root):
+    def __init__(self, output_root, *, automatic_visuals=False):
         self._output = Path(output_root).resolve()
+        self._automatic_visuals = automatic_visuals
         self._lock = Lock()
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="eir-run")
         self._current: _Run | None = None
@@ -142,16 +180,16 @@ class RunManager:
         with self._lock:
             if self._current and self._current.snapshot.status in _ACTIVE:
                 raise RunConflict("Finish or discard the current run before starting another.")
-            if source_path is None and source_extractor != "pypdf":
-                raise RunConflict("Choose an original PDF to use a PDF text extractor.")
+            if source_path is None and source_extractor not in {"pypdf", "auto"}:
+                raise RunConflict("Choose a primary source to use a PDF text reader.")
             if reference_bundle_id is not None and (source_path is None or not self._bundle_id_valid(reference_bundle_id)):
-                raise RunConflict("Choose a selected PDF and a saved run with verified references.")
-            reference_paths = tuple(dict.fromkeys(Path(path).resolve() for path in reference_paths))
+                raise RunConflict("Choose a primary source and a saved run with verified references.")
+            reference_paths = tuple(dict.fromkeys(_source_input(path) for path in reference_paths))
             if reference_paths and source_path is None:
-                raise RunConflict("Choose an original PDF to use additional PDF references.")
-            source_path = Path(source_path) if source_path is not None else None
-            if reference_paths and source_path.resolve() in reference_paths:
-                raise RunConflict("Choose different PDFs for the original and additional references.")
+                raise RunConflict("Choose a primary source before adding supporting references.")
+            source_path = _source_input(source_path) if source_path is not None else None
+            if source_path in reference_paths:
+                raise RunConflict("Choose different files for the primary and supporting sources.")
             run_id = _run_id()
             directory = self._output / "runs" / run_id
             directory.mkdir(parents=True)
@@ -160,7 +198,7 @@ class RunManager:
                                    source_extractor=source_extractor if source_path is not None else None,
                                    reference_names=tuple(path.name for path in reference_paths)),
                        directory, source_path=source_path, reference_bundle_id=reference_bundle_id,
-                       reference_paths=reference_paths)
+                       reference_paths=reference_paths, auto_sources=source_extractor == "auto")
             run.log.append(_event("human", "run_requested", request=spec.model_dump(mode="json")))
             self._current = run
             self._executor.submit(self._outline, run, None)
@@ -213,7 +251,8 @@ class RunManager:
                 prepared=PreparedOutline(inputs.outline, (), inputs.chunks, pinned_source=True,
                                          evidence_checked=any(event.get("action") == "outline_evidence_checked"
                                                               for event in log),
-                                         audience=inputs.spec.audience, guidance=inputs.guidance),
+                                         audience=inputs.spec.audience, guidance=inputs.guidance,
+                                         confirmations=inputs.instructor_confirmations),
             )
             run.log.append(_event("human", "full_deck_rereview_requested", source_bundle=bundle_id))
             self._current = run
@@ -229,18 +268,42 @@ class RunManager:
             run.log.append(_event("human", "outline_rejected", note=feedback, revision=revision))
             run.prepared = None
             run.snapshot = replace(run.snapshot, status="outlining", revision=revision + 1,
-                                   outline=None, sources=(), total_slides=0, supplemental_message=None,
+                                   outline=None, sources=(), total_slides=0, supplemental_message=None, reviewed_slides=(),
                                    message="Revising the outline.")
             self._executor.submit(self._outline, run, feedback)
 
-    def approve(self, run_id, revision, *, image_record=None):
+    def approve(self, run_id, revision, *, image_record=None, visual_selections=(), automatic_visuals=None):
         with self._lock:
             run = self._awaiting(run_id, revision)
             if run.snapshot.outline_blocked:
                 raise RunConflict("Resolve the outline evidence gaps before approving.")
+            figures = []
             if image_record is not None:
                 images, credits = load_image_records(image_record, run.prepared.outline)
-                run.figures = tuple(zip(images, credits, strict=True))
+                figures.extend(zip(images, credits, strict=True))
+            candidates = {candidate.id: candidate for candidate in run.snapshot.visual_candidates}
+            selected_slides = set()
+            for candidate_id in dict.fromkeys(visual_selections):
+                if candidate_id not in candidates:
+                    raise RunConflict("Choose visuals from the current outline revision.")
+                candidate = candidates[candidate_id]
+                if not candidate.preview:
+                    raise RunConflict("Choose a visual that has an exportable preview.")
+                number = candidate.slide_number
+                if number in selected_slides:
+                    raise RunConflict("Select one proposed visual per teaching slide.")
+                selected_slides.add(number)
+                credit = {"slide_number": number, "slide_title": run.prepared.outline.entries[number - 1].title,
+                          "alt_text": candidate.description, "credit": f"{candidate.source_name} · {candidate.source_location}",
+                          "source_sha256": candidate.source_sha256, "sha256": sha256(candidate.preview).hexdigest(),
+                          "reuse_confirmed": True, "changes": "Instructor confirmed reuse of this source excerpt."}
+                figures.append((ImagePlacement(number, candidate.preview, credit["alt_text"], credit["credit"], None),
+                                credit))
+            run.figures = tuple(figures)
+            run.automatic_visuals = self._automatic_visuals if automatic_visuals is None else automatic_visuals
+            if visual_selections:
+                run.log.append(_event("human", "source_visual_reuse_confirmed", revision=revision,
+                                      candidate_ids=list(dict.fromkeys(visual_selections))))
             run.log.append(_event("human", "outline_approved", revision=revision))
             run.snapshot = replace(run.snapshot, status="generating",
                                    message=f"Writing slide 1 of {run.snapshot.total_slides}.")
@@ -253,6 +316,9 @@ class RunManager:
             self._save_partial_log(run)
             run.prepared = None
             run.selected_source = None
+            run.source_documents = ()
+            run.source_path = None
+            run.reference_paths = ()
             run.snapshot = replace(run.snapshot, status="discarded", message="Outline discarded.")
 
     def review_page(self, run_id, revision, page_number):
@@ -262,6 +328,8 @@ class RunManager:
             run = self._awaiting(run_id, revision)
             if run.selected_source is None:
                 raise RunConflict("Select an original PDF to review a page visually.")
+            if run.selected_source.extractor == "pptx":
+                raise RunConflict("Use the PowerPoint slide previews for this source.")
             if not config.get("visual"):
                 raise RunConflict("Configure a visual model before requesting a page review.")
             if type(page_number) is not int or not 1 <= page_number <= run.selected_source.page_count:
@@ -275,8 +343,8 @@ class RunManager:
 
         with self._lock:
             run = self._awaiting(run_id, revision)
-            if run.selected_source is None or config["provider"] != "anthropic":
-                raise RunConflict("Select an original PDF and configure Anthropic to look up references.")
+            if run.selected_source is None or config["provider"] not in {"anthropic", "openai"}:
+                raise RunConflict("Select a primary source and configure Anthropic or OpenAI to look up references.")
             if type(slide_number) is not int or not 1 <= slide_number <= run.snapshot.total_slides:
                 raise RunConflict(f"Choose a slide from 1 to {run.snapshot.total_slides}.")
             url = validate_reference_url(reference_url)
@@ -298,6 +366,102 @@ class RunManager:
             run.snapshot = replace(run.snapshot, supplementing_slide=slide_number,
                                    supplemental_message=f"Checking the selected pages for slide {slide_number}.")
             self._executor.submit(self._check_added_pages, run, slide_number, additions)
+
+    @staticmethod
+    def _point(run, slide_number, point_number):
+        if type(slide_number) is not int or not 1 <= slide_number <= run.snapshot.total_slides:
+            raise RunConflict("Choose a slide from this outline.")
+        points = run.prepared.evidence[slide_number - 1].teaching_points
+        if type(point_number) is not int or not 1 <= point_number <= len(points):
+            raise RunConflict("Choose a teaching point from this slide.")
+        return points[point_number - 1]
+
+    def mark_slide_reviewed(self, run_id, revision, slide_number, value=True):
+        with self._lock:
+            run = self._awaiting(run_id, revision)
+            if type(slide_number) is not int or not 1 <= slide_number <= run.snapshot.total_slides:
+                raise RunConflict("Choose a slide from this outline.")
+            reviewed = set(run.snapshot.reviewed_slides)
+            if value:
+                reviewed.add(slide_number)
+            else:
+                reviewed.discard(slide_number)
+            run.log.append(_event("human", "slide_reviewed", revision=revision,
+                                  slide_number=slide_number, reviewed=bool(value)))
+            run.snapshot = replace(run.snapshot, reviewed_slides=tuple(sorted(reviewed)))
+
+    def confirm_point(self, run_id, revision, slide_number, point_number):
+        with self._lock:
+            run = self._awaiting(run_id, revision)
+            point = self._point(run, slide_number, point_number)
+            if not point.blocked:
+                raise RunConflict("Choose an unresolved teaching point to confirm.")
+            prepared = confirm_teaching_point(run.prepared, slide_number - 1, point_number - 1)
+            run.log.append(_event("human", "teaching_point_confirmed", revision=revision,
+                                  slide_number=slide_number, point_number=point_number,
+                                  wording=point.point, original_gap=point.gap))
+            self._update_slide_evidence(run, prepared, slide_number, "Teaching point confirmed by the instructor.")
+
+    def use_outline_passage(self, run_id, revision, slide_number, point_number, source_index, pages):
+        with self._lock:
+            run = self._awaiting(run_id, revision)
+            self._point(run, slide_number, point_number)
+            if type(source_index) is not int or not 0 <= source_index < len(run.source_documents):
+                raise RunConflict("Choose a source from this run.")
+            document = run.source_documents[source_index]
+            if source_index:
+                excerpts = {int(chunk["pages"]): chunk for chunk in reference_evidence(document)}
+            else:
+                excerpts = {page.number: document.as_evidence(page) for page in document.pages if page.text}
+            if not 1 <= len(pages) <= 3 or any(type(n) is not int or n not in excerpts for n in pages):
+                raise RunConflict("Choose up to three pages or slides that have readable text.")
+            additions = tuple(excerpts[n] for n in pages)
+            run.log.append(_event("human", "source_passage_selected", revision=revision, slide_number=slide_number,
+                                  point_number=point_number, source=document.filename, pages=list(pages)))
+            run.snapshot = replace(run.snapshot, supplementing_slide=slide_number,
+                                   supplemental_message=f"Checking the selected passage for slide {slide_number}.")
+            focus = (point_number, tuple(chunk["id"] for chunk in additions))
+            self._executor.submit(self._check_added_pages, run, slide_number, additions, focus=focus)
+
+    def revise_outline_point(self, run_id, revision, slide_number, point_number, text=None):
+        with self._lock:
+            run = self._awaiting(run_id, revision)
+            old = self._point(run, slide_number, point_number)
+            prepared = run.prepared
+            index = slide_number - 1
+            entry = prepared.outline.entries[index]
+            required = entry.required_points.copy()
+            changes = {}
+            if text is not None:
+                text = text.strip()
+                if not text or len(text) > 2000:
+                    raise RunConflict("Enter revised wording between 1 and 2,000 characters.")
+            if point_number <= len(required):
+                if text is None:
+                    required.pop(point_number - 1)
+                else:
+                    required[point_number - 1] = text
+                changes["required_points"] = required
+            elif text is None:
+                raise RunConflict("Revise a learning objective or reveal question with replacement wording.")
+            elif point_number == len(required) + 1:
+                changes["objective"] = text
+            else:
+                questions = entry.reveal_prompts.copy()
+                questions[point_number - len(required) - 2] = text
+                changes["reveal_prompts"] = questions
+            revised = type(entry).model_validate({**entry.model_dump(), **changes})
+            entries = prepared.outline.entries.copy()
+            entries[index] = revised
+            confirmations = tuple(tuple(point for point in prepared.confirmed_points(i) if point in entry_points(item))
+                                  for i, item in enumerate(entries))
+            prepared = replace(prepared, outline=prepared.outline.model_copy(update={"entries": entries}),
+                               confirmations=confirmations)
+            run.log.append(_event("human", "outline_point_changed", revision=revision, slide_number=slide_number,
+                                  point_number=point_number, previous_wording=old.point, new_wording=text))
+            run.snapshot = replace(run.snapshot, supplementing_slide=slide_number,
+                                   supplemental_message=f"Rechecking slide {slide_number} after your edit.")
+            self._executor.submit(self._check_added_pages, run, slide_number, (), prepared)
 
     def repair_slide(self, run_id, revision, slide_number, feedback="", *, page_numbers=(), reference_url="",
                      revised_title=None, notes_only=False):
@@ -382,7 +546,11 @@ class RunManager:
                 run.log.append(_event("eir", "provider_selected", provider=config["provider"],
                                       model=config["model"]))
                 if run.source_path is not None:
-                    run.selected_source = read_selected_pdf(run.source_path, extractor=run.snapshot.source_extractor)
+                    extractor = run.snapshot.source_extractor
+                    try:
+                        run.selected_source = _read_run_source(run.source_path, extractor)
+                    except SourcePdfError as error:
+                        raise SourcePdfError(f"{run.snapshot.source_name}: {error}") from error
                     sources = {}
                     if run.reference_bundle_id is not None:
                         _, saved = self._load_bundle(run.reference_bundle_id)
@@ -393,13 +561,19 @@ class RunManager:
                         run.log.append(_event("eir", "saved_references_selected", source_bundle=run.reference_bundle_id,
                                               count=len(sources)))
                     reference_warnings = []
+                    documents = [run.selected_source]
+                    hashes = {run.selected_source.sha256}
                     for path in run.reference_paths:
                         try:
-                            reference = read_selected_pdf(path, extractor=run.snapshot.source_extractor)
+                            reference = _read_run_source(path, extractor)
                         except SourcePdfError as error:
                             raise SourcePdfError(f"{path.name}: {error}") from error
                         if reference.sha256 == run.selected_source.sha256:
-                            raise RunConflict(f"{path.name} matches the original PDF. Choose a different reference.")
+                            raise RunConflict(f"{path.name} matches the primary source. Choose a different reference.")
+                        if reference.sha256 in hashes:
+                            continue
+                        hashes.add(reference.sha256)
+                        documents.append(reference)
                         chunks = reference_evidence(reference)
                         sources.update((chunk["id"], chunk) for chunk in chunks)
                         reference_warnings.extend(f"{reference.filename}: {warning}" for warning in reference.warnings)
@@ -407,6 +581,7 @@ class RunManager:
                                               sha256=reference.sha256, extractor=reference.extractor,
                                               warnings=reference.warnings))
                     run.retained_references = tuple(sources.values())
+                    run.source_documents = tuple(documents)
                     run.log.append(_event("eir", "source_selected", source_mode="selected_pdf",
                                           filename=run.selected_source.filename, sha256=run.selected_source.sha256,
                                           extractor=run.selected_source.extractor,
@@ -414,12 +589,17 @@ class RunManager:
                     with self._lock:
                         run.snapshot = replace(run.snapshot, source_warnings=(*run.selected_source.warnings,
                                                                             *reference_warnings),
-                                               source_pages=run.selected_source.page_count)
+                                               source_pages=run.selected_source.page_count,
+                                               source_extractor=run.selected_source.extractor,
+                                               source_options=tuple((doc.filename, doc.page_count) for doc in documents))
                 else:
                     run.log.append(_event("eir", "source_selected", source_mode="indexed"))
             with capture_usage_log(run.log):
                 prepared = prepare_outline(run.snapshot.spec, feedback, selected_source=run.selected_source,
                                            supplemental=run.retained_references)
+                if run.source_documents and (run.auto_sources or any(doc.extractor == "pptx"
+                                                                  for doc in run.source_documents)):
+                    prepared = self._enrich_outline(run, prepared, config, lookup=feedback is None)
         except Exception as error:
             self._fail(run, "preparing the outline", error)
             return
@@ -437,12 +617,100 @@ class RunManager:
                               outline=prepared.outline.model_dump(mode="json"),
                               evidence=[asdict(evidence) for evidence in prepared.evidence]))
 
-    def _check_added_pages(self, run, slide_number, additions):
+    def _enrich_outline(self, run, prepared, config, *, lookup):
+        from src.source_pptx import presentation_image_candidates
+
+        candidates = []
+        inspected = set()
+        primary_reviews = {review.page_number: review for review in run.snapshot.visual_reviews}
+        with self._lock:
+            run.snapshot = replace(run.snapshot, message="Checking for missing evidence and relevant visuals.")
+
+        # Limit automatic network calls per outline. Remaining gaps stay actionable in the review form.
+        if lookup and prepared.evidence_checked and config["provider"] in {"anthropic", "openai"}:
+            gaps = [(i, row) for i, evidence in enumerate(prepared.evidence)
+                    for row in evidence.teaching_points if row.blocked and not row.requires_primary]
+            for index, row in gaps[:2]:
+                entry = prepared.outline.entries[index]
+                query = entry.model_copy(update={"objective": row.point, "required_points": [], "reveal_prompts": []})
+                try:
+                    result = find_supplemental_sources(query)
+                    run.log.append(_event("eir", "automatic_supplemental_lookup", slide_number=index + 1,
+                                          results=len(result.chunks), leads=result.leads, errors=result.errors))
+                    if result.chunks:
+                        prepared = attach_supplemental(prepared, index, result,
+                                                       primary_candidates=run.retained_references)
+                        retained = {chunk["id"]: chunk for chunk in (*run.retained_references, *result.chunks)}
+                        run.retained_references = tuple(retained.values())
+                except (OSError, ValueError, APIError, RequestException) as error:
+                    run.log.append(_event("eir", "automatic_supplemental_lookup_failed", slide_number=index + 1,
+                                          error_type=type(error).__name__))
+
+        for index, entry in enumerate(prepared.outline.entries, 1):
+            for source in run.source_documents:
+                is_pptx = source.extractor == "pptx"
+                if is_pptx:
+                    visual_pages = {page.number for page in source.pages if page.visual_candidates}
+                    anchors = [int(chunk["pages"]) for chunk in source.evidence_for(entry)]
+                    pages = tuple(dict.fromkeys(p for n in anchors for p in (n, n + 1, n - 1)
+                                                if p in visual_pages))
+                else:
+                    pages = gap_review_pages(source, entry, limit=1)
+                for page in pages:
+                    location = f"{'Slide' if is_pptx else 'PDF page'} {page}"
+                    key = (source.sha256, page)
+                    if key in inspected or len(inspected) >= 4:
+                        continue
+                    inspected.add(key)
+                    findings = uncertainties = ()
+                    try:
+                        if is_pptx:
+                            pictures = presentation_image_candidates(source, page)
+                            findings = next(p.visual_candidates for p in source.pages if p.number == page)
+                        else:
+                            image, _ = render_page(source.pdf_bytes, page)
+                            pictures = ((location, image, f"Source document preview, {location}"),)
+                            if config.get("visual"):
+                                review = review_extracted_page(source, page)
+                                findings, uncertainties = review.missing, review.uncertainties
+                                if source is run.selected_source:
+                                    primary_reviews[page] = review
+                                run.log.append(_event("eir", "visual_review", **asdict(review)))
+                    except (OSError, ValueError, APIError, RequestException) as error:
+                        run.log.append(_event("eir", "automatic_visual_check_failed", slide_number=index,
+                                              source=source.filename, page_number=page, error_type=type(error).__name__))
+                        continue
+                    for label, preview, alt in pictures[:1]:
+                        candidates.append(VisualCandidate(uuid4().hex, index, source.filename, location,
+                                                          alt or label, preview, source.sha256, findings, uncertainties))
+                    if not pictures and findings:
+                        candidates.append(VisualCandidate(uuid4().hex, index, source.filename, location,
+                                                          "Table or chart in the source slide", b"", source.sha256,
+                                                          findings, (), "Review in the original presentation"))
+        with self._lock:
+            run.snapshot = replace(run.snapshot, visual_candidates=tuple(candidates),
+                                   visual_reviews=tuple(primary_reviews[p] for p in sorted(primary_reviews)))
+        return prepared
+
+    def _update_slide_evidence(self, run, prepared, slide_number, message):
+        changed = run.prepared.outline.entries[slide_number - 1] != prepared.outline.entries[slide_number - 1]
+        run.prepared = prepared
+        revision = run.snapshot.revision + 1
+        if prepared.evidence_checked:
+            self._log_outline_evidence(run, prepared, revision)
+        run.snapshot = replace(run.snapshot, outline=prepared.outline, sources=prepared.evidence, revision=revision,
+                               reviewed_slides=tuple(n for n in run.snapshot.reviewed_slides if n != slide_number),
+                               visual_candidates=tuple(candidate for candidate in run.snapshot.visual_candidates
+                                                       if not changed or candidate.slide_number != slide_number),
+                               supplementing_slide=None, supplemental_message=message)
+
+    def _check_added_pages(self, run, slide_number, additions, candidate=None, *, focus=None):
         from src.llm import capture_usage_log
 
         try:
             with capture_usage_log(run.log):
-                prepared = recheck_entry(run.prepared, slide_number - 1, (*additions, *run.retained_references))
+                prepared = recheck_entry(candidate or run.prepared, slide_number - 1,
+                                         (*additions, *run.retained_references), **({"focus": focus} if focus else {}))
         except (OSError, ValueError, APIError, RequestException) as error:
             _LOGGER.warning("Outline evidence recheck failed for run %s (%s)", run.snapshot.id, type(error).__name__)
             with self._lock:
@@ -450,12 +718,7 @@ class RunManager:
                                        supplemental_message="Could not check those pages. Try again or revise the outline.")
             return
         with self._lock:
-            run.prepared = prepared
-            revision = run.snapshot.revision + 1
-            self._log_outline_evidence(run, prepared, revision)
-            run.snapshot = replace(run.snapshot, sources=prepared.evidence, revision=revision,
-                                   supplementing_slide=None,
-                                   supplemental_message=f"Evidence checks updated for slide {slide_number}.")
+            self._update_slide_evidence(run, prepared, slide_number, f"Evidence checks updated for slide {slide_number}.")
 
     def _review(self, run, page_number):
         from src.llm import capture_usage_log
@@ -512,13 +775,9 @@ class RunManager:
         else:
             message = f"No source excerpts could be verified for slide {slide_number}."
         with self._lock:
-            run.prepared = prepared
             retained = {chunk["id"]: chunk for chunk in (*run.retained_references, *result.chunks)}
             run.retained_references = tuple(retained.values())
-            if prepared.evidence_checked:
-                self._log_outline_evidence(run, prepared, run.snapshot.revision + 1)
-            run.snapshot = replace(run.snapshot, sources=prepared.evidence, revision=run.snapshot.revision + 1,
-                                   supplementing_slide=None, supplemental_message=message)
+            self._update_slide_evidence(run, prepared, slide_number, message)
 
     def _review_inputs_path(self, bundle_id):
         folder = self._output / ".review-inputs"
@@ -537,7 +796,8 @@ class RunManager:
                 temporary = Path(staging) / "review-inputs.json"
                 write_review_inputs(temporary, deck_path, spec=run.snapshot.spec, outline=prepared.outline,
                                     deck=draft.deck, source=run.selected_source, chunks=prepared.chunks,
-                                    visual_reviews=run.snapshot.visual_reviews, guidance=prepared.guidance)
+                                    visual_reviews=run.snapshot.visual_reviews, guidance=prepared.guidance,
+                                    instructor_confirmations=prepared.confirmations)
                 temporary.replace(destination)
         except (OSError, ReviewInputsError) as error:
             if required:
@@ -578,13 +838,28 @@ class RunManager:
 
             with capture_usage_log(run.log):
                 draft = build_deck(run.prepared, on_slide=update_progress)
+                if run.automatic_visuals:
+                    from src.automatic_visuals import find_automatic_visuals
+
+                    with self._lock:
+                        run.snapshot = replace(run.snapshot, message="Finding and verifying visuals for the finished slides.")
+                    visuals = find_automatic_visuals(
+                        draft.deck, run.prepared.outline, run.source_documents, audience=run.snapshot.spec.audience,
+                        occupied=tuple(credit["slide_number"] for _, credit in run.figures),
+                    )
+                    run.figures += visuals.figures
+                    run.log.append(_event("eir", "automatic_visuals_checked", added=len(visuals.figures),
+                                          notes=visuals.notes))
+                    with self._lock:
+                        run.snapshot = replace(run.snapshot, message="Checking the slides as a complete lesson.")
                 draft = self._review_lesson(run, draft, credits=tuple(credit for _, credit in run.figures))
             stage = "exporting the review files"
             artifacts = _paths(run.directory)
             with TemporaryDirectory(dir=run.directory) as staging:
                 staged = _paths(Path(staging))
                 export_draft(draft, staged, run.log, selected_source=run.selected_source,
-                             visual_reviews=run.snapshot.visual_reviews, figures=run.figures)
+                             visual_reviews=run.snapshot.visual_reviews, figures=run.figures,
+                             instructor_confirmations=run.prepared.confirmations)
                 saved = self._persist_review_inputs(run, draft, run.prepared, staged.deck, run.directory)
                 staged.deck.replace(artifacts.deck)
                 staged.packet.replace(artifacts.packet)
@@ -639,7 +914,9 @@ class RunManager:
                 draft, grade = repair_draft_slide(run.draft, entry, index, ordered,
                                                  correction=correction, attempt=attempt, notes_only=notes_only,
                                                  audience=run.snapshot.spec.audience,
-                                                 guidance=(*run.prepared.guidance, *run.retained_references))
+                                                 guidance=(*run.prepared.guidance, *run.retained_references),
+                                                 **({"confirmed_points": run.prepared.confirmed_points(index)}
+                                                    if run.prepared.confirmed_points(index) else {}))
             run.log.append(_event("eir", "slide_repair_reviewed", slide_number=slide_number, attempt=attempt,
                                   passed=grade.passed, problems=grade.problems))
             if draft is None:
@@ -660,6 +937,13 @@ class RunManager:
                     figures = restore_standard_figures(run.snapshot.artifacts.deck, run.log, Path(staging))
                 except ValueError as error:
                     raise RunConflict(str(error)) from error
+                prior = run.draft.deck.slides[index]
+                revised = draft.deck.slides[index]
+                if (prior.title, prior.bullets, prior.reveal_prompts) != (
+                    revised.title, revised.bullets, revised.reveal_prompts
+                ):
+                    figures = tuple((placement, credit) for placement, credit in figures
+                                    if credit["slide_number"] != slide_number or not credit.get("automatic"))
                 with capture_usage_log(run.log):
                     draft = self._review_lesson(run, draft, outline, credits=tuple(credit for _, credit in figures))
                 audit = [*run.log, _event("verdict", "slide_repaired", slide_index=index, attempt=attempt,
@@ -667,7 +951,8 @@ class RunManager:
                                           primary_pages=[chunk["pages"] for chunk in ordered
                                                          if chunk.get("kind") != "supplemental"])]
                 export_draft(draft, _paths(bundle), audit, selected_source=run.selected_source,
-                             visual_reviews=run.snapshot.visual_reviews, figures=figures)
+                             visual_reviews=run.snapshot.visual_reviews, figures=figures,
+                             instructor_confirmations=prepared.confirmations)
                 saved = self._publish_review_bundle(run, draft, prepared, _paths(bundle).deck, directory)
         except Exception as error:
             kind = type(error).__name__
@@ -730,7 +1015,8 @@ class RunManager:
                 write_packet(draft.deck, draft.grades, draft.attempts, staged.packet,
                              selected_source=run.selected_source, visual_reviews=run.snapshot.visual_reviews,
                              full_deck_review=True, lesson_review=draft.lesson_review,
-                             image_credits=credits)
+                             image_credits=credits, instructor_confirmations=run.prepared.confirmations,
+                             visual_search=automatic_visual_summary(run.log, credits))
                 write_run_log(staged.log, run.log)
                 self._publish_review_bundle(run, draft, run.prepared, staged.deck, run.directory,
                                             inputs_required=True)

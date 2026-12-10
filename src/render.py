@@ -1,5 +1,6 @@
 from dataclasses import dataclass
 from functools import lru_cache
+from io import BytesIO
 from math import ceil
 from pathlib import Path
 
@@ -36,19 +37,21 @@ _CONTINUATION = "Eir teaching continuation"
 @dataclass(frozen=True)
 class ImagePlacement:
     slide_number: int
-    path: Path
+    path: Path | bytes
     alt_text: str
     credit: str
-    source_url: str
+    source_url: str | None
     key: tuple[tuple[str, str], ...] = ()
 
 
 def _citation_text(c, *, enriched, include_location):
-    label = "Supplemental source" if c.kind == "supplemental" else "Primary CPG"
+    label = "Supplemental source" if c.kind == "supplemental" else (
+        "Primary source" if c.has_slide_locator else "Primary CPG"
+    )
     text = f"{label}: {c.source}" if enriched else c.source
     if include_location:
         text += f", {c.section}"
-        if c.pages:
+        if c.pages and not c.has_slide_locator:
             text += f", pp. {c.pages}"
     return text
 
@@ -354,22 +357,38 @@ def _add_image(slide, placement, index, count):
         key = _textbox(slide, key_text, x, y, key_width, height, 12, _INK)
         key.name = f"Eir figure key {index + 1}"
         x += key_width + 0.12
-    with Image.open(placement.path) as image:
+    payload = BytesIO(placement.path) if isinstance(placement.path, bytes) else str(placement.path)
+    with Image.open(payload) as image:
         scale = min(width / image.width, height / image.height)
         image_width, image_height = image.width * scale, image.height * scale
     _rect(slide, x, y, width, height, _PALE_BLUE)
     picture = slide.shapes.add_picture(
-        str(placement.path), Inches(x + (width - image_width) / 2),
+        payload, Inches(x + (width - image_width) / 2),
         Inches(y + (height - image_height) / 2), Inches(image_width), Inches(image_height)
     )
     picture.name = "Eir credited image"
     picture._element.nvPicPr.cNvPr.set("descr", placement.alt_text)
     credit = _textbox(slide, placement.credit, _IMAGE_LEFT, y + height + 0.07, width, credit_height, 11,
                       _TEAL)
-    for paragraph in credit.text_frame.paragraphs:
-        for run in paragraph.runs:
-            run.hyperlink.address = placement.source_url
-            run.font.underline = True
+    if placement.source_url:
+        for paragraph in credit.text_frame.paragraphs:
+            for run in paragraph.runs:
+                run.hyperlink.address = placement.source_url
+                run.font.underline = True
+
+
+def automatic_figure_fits(slide, placement):
+    """Check automatic placements with the same body and caption sizing used on export."""
+    preview = Presentation()
+    body = preview.slides.add_slide(preview.slide_layouts[1])
+    _teaching_body(body, slide.bullets, _IMAGE_LEFT - 0.36)
+    frame = body.placeholders[1].text_frame
+    if any(run.font.size.pt < 17 for paragraph in frame.paragraphs for run in paragraph.runs):
+        return False
+    width = _RIGHT - _IMAGE_LEFT
+    height = 4.6 - _caption_height(placement.credit, width, 11) - 0.22
+    with Image.open(BytesIO(placement.path)) as image:
+        return min(height, width * image.height / image.width) >= 1.45
 
 
 def _add_references(prs, refs, *, enriched):

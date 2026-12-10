@@ -149,3 +149,46 @@ def test_pdf_excerpt_gets_verified_physical_page():
                                   "https://www.resus.org.uk:999/guidance"])
 def test_unsafe_url_rejected(url):
     assert supplemental._canonical_url(url) is None
+
+
+def test_openai_lookup_uses_publication_abstracts_and_fixed_hosts(monkeypatch):
+    monkeypatch.setattr(llm, "config", {"provider": "openai"})
+    transport = Mock()
+    response = transport.return_value.getresponse.return_value
+    response.status = 200
+    quote = "Peer feedback improved learners' recall during the study."
+    response.read.side_effect = [
+        json.dumps({"resultList": {"result": [{"source": "MED", "id": "123",
+                    "title": "A search hit without an abstract", "snippet": quote}]}}).encode(),
+        json.dumps({"message": {"items": [{"DOI": "10.1234/study", "title": ["Learning study"],
+                    "abstract": "<jats:p>" + quote.replace("feedback", "<i>feedback</i>") + "</jats:p>",
+                    "URL": "http://127.0.0.1/"}]}}).encode(),
+    ]
+    monkeypatch.setattr(supplemental, "HTTPSConnection", transport)
+    result = supplemental.find_supplemental_sources(OutlineEntry(
+        title="Peer feedback", objective="Explain recall.", time_minutes=1, chunk_ids=["PRIVATE-ID"]))
+    chunk, = result.chunks
+    assert chunk["text"] == quote
+    assert chunk["url"] == "https://api.crossref.org/works/10.1234/study"
+    assert chunk["section"] == f"Crossref abstract, Characters 1-{len(quote)} of fetched text"
+    assert result.leads == ("https://pubmed.ncbi.nlm.nih.gov/123/",)
+    assert [call.args[0] for call in transport.call_args_list] == ["www.ebi.ac.uk", "api.crossref.org"]
+    assert "PRIVATE" not in str(transport.return_value.request.call_args_list)
+
+
+def test_openai_pubmed_reference_rejects_mismatched_ids_and_redirects(monkeypatch):
+    monkeypatch.setattr(llm, "config", {"provider": "openai"})
+    transport = Mock()
+    response = transport.return_value.getresponse.return_value
+    response.status = 200
+    response.read.return_value = json.dumps({"resultList": {"result": [
+        {"source": "MED", "id": "456", "title": "Other", "abstractText": QUOTE}]}}).encode()
+    monkeypatch.setattr(supplemental, "HTTPSConnection", transport)
+    entry = OutlineEntry(title="Chest compressions", objective="Timing", time_minutes=1)
+    url = "https://pubmed.ncbi.nlm.nih.gov/123/"
+    assert not supplemental.find_supplemental_sources(entry, reference_url=url).chunks
+    response.status = 302
+    result = supplemental.find_supplemental_sources(entry, reference_url=url)
+    assert result.errors == ("PubMed registry request failed.",)
+    assert not result.chunks
+    assert transport.call_count == 2

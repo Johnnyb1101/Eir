@@ -113,10 +113,14 @@ def _source_data(chunks):
              "text": " ".join(chunk.get("full_text", chunk["text"]).split())} for chunk in chunks]
 
 
-def check_entry(entry, chunks):
+def check_entry(entry, chunks, *, focus=None):
     prompt = (f"{EVIDENCE_RULES}\nAssess this existing outline entry without rewriting it.\n"
               f"Sources: {json.dumps(_source_data(chunks), ensure_ascii=False)}\n"
               f"Response schema: {json.dumps(EntryChecks.model_json_schema())}\nEntry: {entry.model_dump_json()}")
+    if focus:
+        point_number, chunk_ids = focus
+        prompt += (f"\nFor point {point_number}, examine these instructor-selected passages first. "
+                   "Use them only if they support the exact requirement: " + json.dumps(chunk_ids))
     return generate(prompt, EntryChecks, system=SYSTEM, agent="outline_evidence", structured=True)
 
 
